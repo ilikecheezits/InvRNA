@@ -1,0 +1,101 @@
+budget_seconds,puzzle,name,length,known_solvable_umfe,known_solvable_mfe,n_distinct,solved_here
+120.0,1,Simple Hairpin,16,True,True,1882230,True
+120.0,21,Tilted Russian Cross,105,True,True,162,True
+120.0,41,Shortie 6,35,True,True,3079,True
+120.0,61,Chicken feet,67,False,False,0,False
+120.0,81,Campfire,212,False,False,0,False
+120.0,2,Arabidopsis Thaliana 6 RNA - Difficulty Level 0,116,True,True,70,True
+120.0,22,This is ACTUALLY Small And Easy 6,400,True,True,0,False
+120.0,42,Runner,116,True,True,0,False
+120.0,62,Bug 18,53,True,True,198,True
+120.0,82,Anemone,214,True,True,0,False
+120.0,3,Prion Pseudoknot - Difficulty Level 0,36,True,True,102692,True
+120.0,23,Shortie 4,17,True,True,58805,True
+120.0,43,Recoil,85,True,True,86,True
+120.0,63,Fractal star x5,400,True,True,0,False
+120.0,83,Fractal 3,119,True,True,0,False
+120.0,4,Human Integrated Adenovirus - Difficulty Level 0,192,True,True,0,False
+120.0,24,Shape Test,104,True,True,12,True
+120.0,44,[CloudBeta] An Arm and a Leg 1.0,63,True,True,2034,True
+120.0,64,Crop circle 2,110,True,True,0,False
+120.0,84,Kyurem 5,104,True,True,24,True
+120.0,5,The Gammaretrovirus Signal - Difficulty Level 0,101,True,True,57,True
+120.0,25,The Minitsry,62,True,True,647,True
+120.0,45,[CloudBeta] 5 Adjacent Stack Multi-Branch Loop,63,True,True,13154,True
+120.0,65,Branching Loop,40,True,True,119,True
+120.0,85,Snowflake Necklace ( or v2.0 ),389,True,True,0,False
+120.0,6,Saccharomyces Cerevisiae - Difficulty Level 0,379,True,True,0,False
+120.0,26,stickshift,26,True,True,200832,True
+120.0,46,Triple Y,97,True,True,189,True
+120.0,66,Bug 38,36,True,True,271,True
+120.0,86,Methaqualone C16H14N2O Structural Representation,355,False,False,0,False
+120.0,7,Fractal 2,284,True,True,0,False
+120.0,27,U,57,True,True,2187,True
+120.0,47,Misfolded Aptamer,50,True,True,2093,True
+120.0,67,Simple Single Bond,61,False,False,0,False
+120.0,87,Cat's Toy 2,97,False,False,0,False
+120.0,8,G-C Placement,12,True,True,114507,True
+120.0,28,Still Life (Sunflower In A Vase),378,True,True,0,False
+120.0,48,Flower power,102,True,True,87,True
+120.0,68,Taraxacum officinale,282,False,False,0,False
+120.0,88,Zigzag Semicircle,34,False,False,0,False
+120.0,9,The Sun,258,True,True,0,False
+120.0,29,Quasispecies 2-2 Loop Challenge,105,True,True,13,True
+120.0,49,Kudzu,101,True,True,1,True
+120.0,69,Headless Bug on Windshield,200,True,True,0,False
+120.0,89,Short String 4,97,False,False,0,False
+120.0,10,Frog Foot,45,True,True,31685,True
+120.0,30,Corner bulge training,31,True,True,191625,True
+120.0,50,"1,2,3and4bulges",105,False,False,0,False
+120.0,70,Pokeball,184,True,True,0,False
+120.0,90,Gladius,400,False,False,0,False
+120.0,11,InfoRNA test 16,36,True,True,42418,True
+120.0,31,Spiral,102,True,True,179,True
+120.0,51,medallion,337,True,True,0,False
+120.0,71,Variation of a crop circle,88,False,False,0,False
+120.0,91,Thunderbolt,392,False,False,0,False
+120.0,12,Mat - Martian 2,213,True,True,0,False
+120.0,32,InfoRNA bulge test,122,True,True,0,False
+120.0,52,[RNA] Repetitious Sequences 8/10,80,False,False,0,False
+120.0,72,Loop next to a Multiloop,73,False,True,10,True
+120.0,92,Mutated chicken feet,100,False,False,0,False
+120.0,13,square,67,True,True,6580,True
+120.0,33,Worm 1,45,True,True,534,True
+120.0,53,Documenting repetitious behavior,400,True,True,0,False
+120.0,73,Snowflake 4,370,False,False,0,False
+120.0,93,Chicken Tracks,116,True,True,0,False
+120.0,14,Six legd turtle 2,98,True,True,0,False
+120.0,34,just down to 1 bulge,96,True,True,9,True
+120.0,54,7 multiloop,92,True,True,1765,True
+120.0,74,Mat - Cuboid,380,True,True,0,False
+120.0,94,Looking Back Again,389,True,True,0,False
+120.0,15,Small and Easy 6,30,True,True,6536,True
+120.0,35,Iron Cross,123,True,True,0,False
+120.0,55,Kyurem 7,102,True,True,28,True
+120.0,75,Misfolded Aptamer 6,75,True,True,87,True
+120.0,95,Multilooping 6,82,True,True,214,True
+120.0,16,Fractile,105,True,True,0,False
+120.0,36,loops and stems,151,True,True,0,False
+120.0,56,JF1,387,True,True,0,False
+120.0,76,Snowflake 3,393,False,False,0,False
+120.0,96,Cesspool,358,False,False,0,False
+120.0,17,Six legd Turtle,105,True,True,0,False
+120.0,37,Water Strider,103,True,True,0,False
+120.0,57,multilooping fun,36,False,False,0,False
+120.0,77,Hard Y and a bit more,105,True,True,2,True
+120.0,97,Hoglafractal,400,False,False,0,False
+120.0,18,snoRNA SNORD64,67,True,True,1416,True
+120.0,38,The Turtle(s) Move(s),316,True,True,0,False
+120.0,58,Multiloop...,111,True,True,2,True
+120.0,78,Mat - Lot 2-2 B,284,False,False,0,False
+120.0,98,Bullseye,202,True,True,0,False
+120.0,19,Chalk Outline,104,True,True,44,True
+120.0,39,Adenine,174,True,True,0,False
+120.0,59,hard Y,68,True,True,278,True
+120.0,79,Shapes and Energy,101,False,True,0,False
+120.0,99,Shooting Star,364,False,False,0,False
+120.0,20,InfoRNA bulge test 9,42,True,True,6262,True
+120.0,40,Tripod5,38,True,True,40217,True
+120.0,60,Mat - Elements & Sections,105,False,False,0,False
+120.0,80,Spiral of 5's,397,False,True,0,False
+120.0,100,Teslagon,382,False,False,0,False
