@@ -996,13 +996,25 @@ def cmd_export(args) -> None:
     dump("budget_timeline", timeline)
 
     # --- crossover sweep --------------------------------------------------
-    sweep, curves = [], []
+    sweep, curves, sequences = [], [], []
+
+    # Carried over from the hit-rate table so a figure can style a point by
+    # target provenance without joining two files to do it.
+    about = {r["target"]: r for r in hit_rate_rows(args.out)}
 
     for record in sweep_records(args.out, "all"):
+        target = about.get(record["target"], {})
+        kept = record.get("solutions", [])
+
         sweep.append({
             **{k: v for k, v in record.items()
                if k not in ("history", "solutions", "structure")},
-            "n_solutions_kept": len(record.get("solutions", []))})
+            "source": target.get("source"),
+            "pairs": target.get("pairs"),
+            "structure": record.get("structure"),
+            # `gflownet_distinct` counts every distinct solution the run
+            # found; only this many were stored, because the record caps it.
+            "n_solutions_kept": len(kept)})
 
         for step, point in enumerate(record.get("history", [])):
             curves.append({"target": record["target"],
@@ -1011,8 +1023,19 @@ def cmd_export(args) -> None:
                            "policy": record["policy"],
                            "step": step, **point})
 
+        # The sequences themselves, so sequence-level figures -- logos,
+        # Hamming heatmaps, mutation maps, GC distributions -- can be drawn
+        # from a CSV instead of reaching back into the JSON. A capped sample
+        # of each run's solutions, not all of them.
+        for rank, sequence in enumerate(kept):
+            sequences.append({"target": record["target"],
+                              "seed": record.get("seed"),
+                              "policy": record["policy"],
+                              "rank": rank, "sequence": sequence})
+
     dump("sweep", sweep)
     dump("sweep_history", curves)
+    dump("sweep_solutions", sequences)
 
     # --- amortisation -----------------------------------------------------
     amortized = []
