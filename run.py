@@ -276,6 +276,22 @@ def cmd_designability(args) -> None:
          args, "designability", args.tag)
 
 
+def identity_tag(*parts) -> str:
+    """Join the things that identify a run into one filename fragment.
+
+    Every component of a run's identity goes in -- the arm's tag, the target,
+    the seed, the method -- because anything left out makes two different runs
+    share a filename, and the second one to finish silently replaces the
+    first. That has happened twice in this project: once when an array's cells
+    all wrote budget_<target>.json without the seed, and once when a tag
+    REPLACED the target so that a twenty-target arm wrote a single file.
+
+    A tag names the arm, not the cell, so it qualifies the identity rather
+    than standing in for it.
+    """
+    return "_".join(str(part) for part in parts if part not in (None, ""))
+
+
 def prespecified_targets(args, catalogue: dict) -> list[str]:
     """Which targets the comparison runs on, in a fixed order.
 
@@ -331,6 +347,11 @@ def budget_replicate(args, name: str, structure: str, seed: int) -> dict:
     results, train_seconds = [], None
     umfe_cap = args.umfe_seconds if args.umfe_seconds > 0 else None
 
+    # Which hardware the policy ran on is part of the result, not a detail of
+    # the environment: a wall-clock comparison where one method had an
+    # accelerator and the rest had cores is measuring two things at once.
+    device_used = None
+
     def record(result: dict) -> None:
         results.append(result)
         at_cutoff = R.solutions_at(result, args.seconds)
@@ -354,22 +375,58 @@ def budget_replicate(args, name: str, structure: str, seed: int) -> dict:
         else:
             continue
 
-        record(R.run_under_budget(
-            R.GENERATOR_LABELS[key], generator, new_oracle(),
-            args.seconds, np.random.default_rng(seed),
-            batch_size=R.FIXED_BATCH.get(key),
-            check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
-            keep_solutions=args.keep_solutions))
+        # A third-party comparator that dies mid-run must not take the rest
+        # of the cell with it: the other methods have already spent their
+        # budget, and losing their rows to a crash in the last one means
+        # re-running the whole cell. The failure is recorded as a row, so it
+        # is visible in the results rather than looking like a method that
+        # was never run.
+        try:
+            record(R.run_under_budget(
+                R.GENERATOR_LABELS[key], generator, new_oracle(),
+                args.seconds, np.random.default_rng(seed),
+                batch_size=R.FIXED_BATCH.get(key),
+                check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
+                keep_solutions=args.keep_solutions))
+        except Exception as error:
+            print(f"  {R.GENERATOR_LABELS[key]:<32} FAILED: "
+                  f"{type(error).__name__}: {error}")
+            results.append({"method": R.GENERATOR_LABELS[key],
+                            "failed": f"{type(error).__name__}: {error}",
+                            "distinct_solutions": None, "solutions": [],
+                            "timeline": [], "batch_ends": []})
 
     if any(m.startswith("gflownet") for m in args.methods):
-        import torch
-        from model import TrajectoryBalanceTrainer, build_policy, gflownet_generator
+        try:
+            import torch
+            from model import (TrajectoryBalanceTrainer, build_policy,
+                               gflownet_generator)
+        except ImportError as error:
+            # The CPU-parity arm runs on a partition where torch may not be
+            # installed. Skipping with a clear line keeps the baseline rows of
+            # that arm, which are still wanted, instead of losing the whole
+            # cell to an import error at the end of a 600 s run.
+            print(f"  GFlowNet rows SKIPPED: {error}")
+            return {"target": name, "structure": structure, "seed": seed,
+                    "train_seconds": None, "break_even": None,
+                    "device": None, "results": results}
 
         cfg = R.gflownet_from_args(args).replace(log_every=0)
+        device_used = str(cfg.resolved_device())
+        print(f"  (GFlowNet on {device_used}; every other method is CPU-only -- "
+              f"run --device cpu for the parity arm)")
+
+        # The policy's label carries its attention window. Without this, a
+        # window-1 ablation arm writes rows named exactly like the
+        # full-history arm, and `compare` averages two different policies
+        # into one method -- the same pooling mistake `sweep_records` exists
+        # to prevent, which is easy to make twice.
+        suffix = ("" if cfg.attention_window is None
+                  else f" window-{cfg.attention_window}")
 
         if "gflownet_training" in args.methods:
             record(R.run_under_budget(
-                "GFlowNet (training included)",
+                f"GFlowNet{suffix} (training included)",
                 lambda o, r, batch_size=512: gflownet_generator(
                     o, r, cfg, seed=seed, workers=args.workers,
                     batch_size=batch_size),
@@ -399,13 +456,13 @@ def budget_replicate(args, name: str, structure: str, seed: int) -> dict:
                                          chunk_size=batch_size)
 
             record(R.run_under_budget(
-                "GFlowNet (inference only)", trained, inference_oracle,
+                f"GFlowNet{suffix} (inference only)", trained, inference_oracle,
                 args.seconds, np.random.default_rng(seed),
                 check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
                 keep_solutions=args.keep_solutions))
 
     analysis = None
-    inference = [r for r in results if r["method"] == "GFlowNet (inference only)"]
+    inference = [r for r in results if r["method"].endswith("(inference only)")]
     baselines = [r for r in results if not r["method"].startswith("GFlowNet")]
     if inference and baselines and train_seconds is not None:
         analysis = R.break_even(train_seconds, inference[0]["per_second"],
@@ -413,7 +470,7 @@ def budget_replicate(args, name: str, structure: str, seed: int) -> dict:
 
     return {"target": name, "structure": structure, "seed": seed,
             "train_seconds": train_seconds, "break_even": analysis,
-            "results": results}
+            "device": device_used, "results": results}
 
 
 def cmd_budget(args) -> None:
@@ -492,13 +549,16 @@ def cmd_budget(args) -> None:
           "break_even": replicates[0]["break_even"],
           "results": replicates[0]["results"]},
          args, "budget",
-         # The seed is part of the run's identity: without it every cell of
-         # an array writes budget_<target>.json and only the last one to
-         # finish survives, which is how a five-seed campaign silently
-         # becomes a one-seed campaign.
-         "_".join(filter(None, [
-             args.tag or name,
-             f"seed{seeds[0]}" if args.task_id is not None else ""])))
+         # Target, seed and tag are ALL part of a run's identity, and the
+         # filename carries all three. The seed, because without it every
+         # cell of an array writes budget_<target>.json and a five-seed
+         # campaign silently becomes a one-seed campaign. The target even
+         # when a tag is given, because a tag names the ARM (`cpuparity`,
+         # `markov`), not the cell: with the tag standing in for the target,
+         # all twenty targets of an arm write one filename and nineteen of
+         # them are lost.
+         identity_tag(args.tag, name,
+                      f"seed{seeds[0]}" if args.task_id is not None else ""))
 
 
 def sweep_tasks(args) -> list[tuple[dict, int]]:
@@ -693,7 +753,10 @@ def eterna_generator(args, method: str):
                                       workers=args.workers,
                                       batch_size=batch_size)
 
-        return "GFlowNet (training included)", factory, None
+        window = cfg.attention_window
+        label = ("GFlowNet (training included)" if window is None
+                 else f"GFlowNet window-{window} (training included)")
+        return label, factory, None
 
     raise SystemExit(f"unknown --method {method!r}")
 
@@ -772,9 +835,10 @@ def cmd_eterna(args) -> None:
           "seconds": args.seconds, "puzzles_not_run": skipped,
           "max_puzzle_length": args.max_puzzle_length,
           "rows": rows}, args, "eterna",
-         "_".join(filter(None, [
-             args.tag or args.method,
-             f"shard{args.shard:02d}" if args.n_shards > 1 else ""])))
+         # Same rule: the method is identity, the tag is a qualifier on top
+         # of it, never a replacement for it.
+         identity_tag(args.tag, args.method,
+                      f"shard{args.shard:02d}" if args.n_shards > 1 else ""))
 
 
 def cmd_smoke(args) -> None:
@@ -853,8 +917,24 @@ def cmd_smoke(args) -> None:
                                 3.0, rng, check_unique_mfe=False)
     check(f"harness respects its budget (overshoot {result['overshoot']:.1f}s)",
           result["overshoot"] < 0.5 * max(result["elapsed"], 1.0))
-    check("the harness starts each method on an empty cache",
-          result["folds"] == result["candidates_evaluated"])
+    # Deterministic, and tests the invariant directly rather than inferring
+    # it from a fold count: pre-poison the cache with a sequence the method
+    # will yield, and require the harness to fold it again anyway. Comparing
+    # folds against candidates looked equivalent but was flaky -- a sampler
+    # that happens to draw a duplicate folds fewer times than it evaluates.
+    poisoned = R.sample_uniform(table, 1, rng)
+    oracle._cache[R.array_to_sequence(poisoned[0])] = -999.0
+
+    def replay(o, r, batch_size=1):
+        while True:
+            yield poisoned
+
+    replayed = R.run_under_budget("cache probe", replay, oracle, 0.2, rng,
+                                  batch_size=1, check_unique_mfe=False)
+    check("the harness re-folds a sequence an earlier method had cached",
+          replayed["folds"] >= 1)
+    check("the poisoned value did not survive into the result",
+          oracle._cache[R.array_to_sequence(poisoned[0])] != -999.0)
     check("solutions are kept for later re-verification",
           len(result["solutions"]) == min(result["distinct_solutions"], 2000))
     check("batch end times are recorded",
@@ -876,6 +956,28 @@ def cmd_smoke(args) -> None:
         batch_size=R.FIXED_BATCH["rnainverse"], check_unique_mfe=False)
     check(f"RNAinverse ran {inverse['n_batches']} restarts, one per yield",
           inverse["batch_size"] == 1 and inverse["n_batches"] >= 1)
+
+    print("result identity")
+    names = {identity_tag(tag, target, f"seed{seed}")
+             for tag in ("", "cpuparity", "markov")
+             for target in ("taneda_4", "taneda_8")
+             for seed in (0, 1)}
+    check(f"every (arm, target, seed) gets its own filename ({len(names)}/12)",
+          len(names) == 12)
+    check("an arm tag qualifies the target rather than replacing it",
+          identity_tag("markov", "taneda_4", "seed0")
+          != identity_tag("markov", "taneda_8", "seed0"))
+
+    print("macro names")
+    taken: set = set()
+    keys = [macro_key(m, taken, qualify=m.startswith("GFlowNet"))
+            for m in ("GFlowNet (training included)",
+                      "GFlowNet (inference only)",
+                      "GFlowNet window-1 (training included)",
+                      "SAMFEO (Zhou et al. 2023)")]
+    check("LaTeX macro names are unique", len(set(keys)) == len(keys))
+    check("LaTeX macro names contain no digits",
+          not any(c.isdigit() for k in keys for c in k))
 
     print("diversity")
     pool = R.arrays_to_sequences(R.sample_uniform(table, 64, rng))
@@ -942,6 +1044,8 @@ METHOD_COLOURS = {
     "adaptive walk (local search)": PINK,
     "GFlowNet (training included)": VIOLET,
     "GFlowNet (inference only)": AQUA,
+    "GFlowNet window-1 (training included)": YELLOW,
+    "GFlowNet window-1 (inference only)": PINK,
 }
 
 
@@ -1011,11 +1115,25 @@ def cmd_figures(args) -> None:
         write(fig, "fig1_collapse")
 
     # --- fig2: compute-matched ---------------------------------------------
+    # Grouped by (arm, target, budget), pooling across FILES. A Slurm array
+    # writes one file per (target, seed), so a figure built from one payload
+    # at a time would claim "median of 1 seed" and then be overwritten by the
+    # next seed's file -- the same identity collision as the filenames, one
+    # layer up. The seeds of a cell belong on one figure, which is the whole
+    # point of the dots.
+    groups: dict = {}
     for payload in load(args.out, "budget"):
-        replicates = payload.get("replicates") or [
+        arm = payload.get("meta", {}).get("args", {}).get("tag") or "main"
+        key = (arm, payload["target"], payload["seconds"])
+        bundle = groups.setdefault(key, [])
+        bundle.extend(payload.get("replicates") or [
             {"seed": payload.get("meta", {}).get("args", {}).get("seed"),
-             "results": payload["results"]}]
-        budget = payload["seconds"]
+             "results": payload["results"]}])
+
+    for (arm, target, budget), replicates in sorted(groups.items()):
+        replicates = sorted(replicates, key=lambda r: (r.get("seed") is None,
+                                                      r.get("seed")))
+        payload = {"target": target, "seconds": budget}
         fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
 
         # Left: one seed's trajectory, named. Overlaying every seed turns this
@@ -1082,11 +1200,12 @@ def cmd_figures(args) -> None:
                          bar.get_y() + bar.get_height() / 2, f"{value:,.0f}",
                          va="center", fontsize=7.5, color=MUTED)
         axes[1].set_xlim(0, span * 1.18)
-        # The budget is part of the identity of the run: taneda_28 was run at
-        # both 600s and 300s, and a name keyed on the target alone silently
-        # overwrote the 600s figure with the 300s one.
-        write(fig, f"fig2_budget_{payload['target']}"
-                   f"_{payload['seconds']:.0f}s")
+        # Target, budget AND arm are all part of the run's identity. taneda_28
+        # was run at both 600s and 300s, and a name keyed on the target alone
+        # overwrote the 600s figure with the 300s one; the campaign's three
+        # arms would do the same thing again to each other.
+        write(fig, identity_tag("fig2_budget", arm, target,
+                                f"{budget:.0f}s"))
 
     # --- fig3: the crossover ------------------------------------------------
     records = sweep_records(args.out)
@@ -1176,14 +1295,15 @@ def cmd_summary(args) -> None:
         frame = pd.DataFrame([{k: v for k, v in r.items() if k != "solutions"}
                               for r in runs])
         section("budget: primary outcome (distinct solutions by the cutoff)")
-        table = (frame.pivot_table(index=["target", "method"],
+        index = ["arm", "target", "method"]
+        table = (frame.pivot_table(index=index,
                                    values=["distinct_at_cutoff", "umfe"],
                                    aggfunc="median")
-                 .join(frame.pivot_table(index=["target", "method"],
-                                         values="seed", aggfunc="nunique")
+                 .join(frame.pivot_table(index=index, values="seed",
+                                         aggfunc="nunique")
                        .rename(columns={"seed": "seeds"})))
-        print(table.sort_values(["target", "distinct_at_cutoff"],
-                                ascending=[True, False]).to_string())
+        print(table.sort_values(["arm", "target", "distinct_at_cutoff"],
+                                ascending=[True, True, False]).to_string())
 
         single = table[table["seeds"] < 2]
         if len(single):
@@ -1325,6 +1445,7 @@ def cmd_export(args) -> None:
 
     for payload in load(args.out, "budget"):
         cutoff = payload.get("seconds")
+        arm = payload.get("meta", {}).get("args", {}).get("tag") or "main"
         replicates = payload.get("replicates") or [{
             "target": payload.get("target"),
             "structure": payload.get("structure"),
@@ -1342,6 +1463,7 @@ def cmd_export(args) -> None:
             for result in replicate.get("results", []):
                 method = result.get("method")
                 budget.append({
+                    "arm": arm, "device": replicate.get("device"),
                     "target": target, "seed": seed,
                     "budget_seconds": cutoff,
                     "train_seconds": replicate.get("train_seconds"),
@@ -1355,14 +1477,14 @@ def cmd_export(args) -> None:
                     elapsed, found = (point if isinstance(point, (list, tuple))
                                       else (point.get("elapsed"),
                                             point.get("solutions")))
-                    timeline.append({"target": target, "seed": seed,
-                                     "method": method, "elapsed": elapsed,
-                                     "solutions": found})
+                    timeline.append({"arm": arm, "target": target,
+                                     "seed": seed, "method": method,
+                                     "elapsed": elapsed, "solutions": found})
 
                 for rank, sequence in enumerate(result.get("solutions", [])):
-                    sequences.append({"target": target, "seed": seed,
-                                      "method": method, "rank": rank,
-                                      "sequence": sequence})
+                    sequences.append({"arm": arm, "target": target,
+                                      "seed": seed, "method": method,
+                                      "rank": rank, "sequence": sequence})
 
     dump("budget", budget)
     dump("budget_timeline", timeline)
@@ -1436,8 +1558,18 @@ def cmd_export(args) -> None:
     print(f"\n{len(written)} tables -> {args.csv}/")
 
 
-def budget_runs(out_dir: str) -> list[dict]:
-    """Every (target, seed, method) row across every budget file.
+def budget_runs(out_dir: str, arm: str | None = None) -> list[dict]:
+    """Every (target, seed, method, arm) row across every budget file.
+
+    The ARM matters as much as the method. The campaign runs the same methods
+    several times over -- on GPU, on CPU for hardware parity, and with the
+    window-1 policy -- and those rows carry identical method labels. Pooling
+    them averages a GPU run with a CPU run under one name, which is the same
+    mistake as pooling the Markov ablation into the full-history sweep, in a
+    third place. So the arm is a first-class column here and every caller
+    either filters by it or reports it.
+
+    An arm is named by the run's --tag; untagged runs are the "main" arm.
 
     Reads the `replicates` block when present and falls back to the old flat
     `results` block, so files written before replication became the default
@@ -1446,6 +1578,10 @@ def budget_runs(out_dir: str) -> list[dict]:
     rows = []
     for payload in load(out_dir, "budget"):
         cutoff = payload.get("seconds")
+        payload_arm = (payload.get("meta", {}).get("args", {}).get("tag")
+                       or "main")
+        if arm is not None and payload_arm != arm:
+            continue
         replicates = payload.get("replicates") or [{
             "target": payload.get("target"),
             "structure": payload.get("structure"),
@@ -1456,15 +1592,23 @@ def budget_runs(out_dir: str) -> list[dict]:
 
         for replicate in replicates:
             for result in replicate.get("results", []):
+                # A method that CRASHED is not a method that found nothing.
+                # Both counts stay None so every downstream filter drops the
+                # row instead of averaging a zero into the comparison.
+                failed = result.get("failed")
                 rows.append({
                     "target": replicate.get("target"),
                     "length": len(replicate.get("structure") or ""),
                     "seed": replicate.get("seed"),
+                    "arm": payload_arm,
+                    "device": replicate.get("device"),
                     "budget_seconds": cutoff,
                     "method": result.get("method"),
+                    "failed": failed,
                     "distinct": result.get("distinct_solutions"),
-                    "distinct_at_cutoff": (R.solutions_at(result, cutoff)
-                                           if cutoff else None),
+                    "distinct_at_cutoff": (None if failed else
+                                           (R.solutions_at(result, cutoff)
+                                            if cutoff else None)),
                     "umfe": result.get("umfe_solutions"),
                     "umfe_rate": result.get("umfe_rate"),
                     "umfe_exact": result.get("umfe_exact"),
@@ -1494,6 +1638,24 @@ def cmd_compare(args) -> None:
     rows = budget_runs(args.out)
     if not rows:
         raise SystemExit("no budget results in " + args.out)
+
+    arms = sorted({r["arm"] for r in rows})
+    rows = [r for r in rows if r["arm"] == args.arm]
+    if not rows:
+        raise SystemExit(f"no rows in arm {args.arm!r}; arms present: {arms}")
+    if len(arms) > 1:
+        print(f"arm: {args.arm}   (not shown: "
+              f"{', '.join(a for a in arms if a != args.arm)}; "
+              f"compare them with --arm)")
+
+    broken = [r for r in rows if r.get("failed")]
+    if broken:
+        print(f"{len(broken)} run(s) FAILED and are excluded from every "
+              f"statistic below (they are not zeros):")
+        for row in broken[:10]:
+            print(f"  {row['target']:<22} {str(row['method'])[:34]:<36} "
+                  f"seed {row['seed']}  {row['failed']}")
+        print()
 
     targets = sorted({r["target"] for r in rows})
     methods = sorted({r["method"] for r in rows})
@@ -1651,9 +1813,9 @@ def cmd_crossover(args) -> None:
         raise SystemExit("no hitrate results: difficulty must be estimated "
                          "from a separate experiment, not from the comparison")
 
-    rows = budget_runs(args.out)
+    rows = budget_runs(args.out, arm=args.arm)
     if not rows:
-        raise SystemExit("no budget results in " + args.out)
+        raise SystemExit(f"no budget results for arm {args.arm!r} in {args.out}")
 
     observations = []
     for target in sorted({r["target"] for r in rows}):
@@ -1748,6 +1910,44 @@ def cmd_crossover(args) -> None:
          args, "crossover", args.tag)
 
 
+DIGIT_WORDS = {"0": "Zero", "1": "One", "2": "Two", "3": "Three", "4": "Four",
+               "5": "Five", "6": "Six", "7": "Seven", "8": "Eight",
+               "9": "Nine"}
+
+
+def macro_key(label: str, taken: set, qualify: bool = False) -> str:
+    """A LaTeX-legal, collision-free control-sequence name for a method.
+
+    Control sequences cannot contain digits, so digits become words rather
+    than being dropped: dropping them maps "window-1" and "window-2" to the
+    same name, and two \\newcommand definitions of one name is a hard LaTeX
+    error -- discovered at `make paper`, which is the worst moment for it.
+    """
+    def camel(text: str) -> str:
+        letters = "".join(DIGIT_WORDS.get(c, c) for c in text
+                          if c.isalnum() or c == " ")
+        return "".join(word.capitalize() for word in letters.split())
+
+    head, _, tail = label.partition(" (")
+    key = camel(head) or "Method"
+
+    # When several methods share a head -- "GFlowNet (training included)" and
+    # "GFlowNet (inference only)" -- BOTH are qualified, not just whichever
+    # one is seen second. Qualifying only the loser leaves the bare name on an
+    # arbitrary variant, so `\\Gflownet` would silently mean "inference only"
+    # because it sorted first, which is worse than a long name.
+    if (qualify or key in taken) and tail:
+        key += camel(tail.rstrip(")"))
+
+    candidate, index = key, 1
+    while candidate in taken:
+        index += 1
+        candidate = (key + DIGIT_WORDS[str(index)] if index < 10
+                     else f"{key}X{index}")
+    taken.add(candidate)
+    return candidate
+
+
 def tex_escape(text: str) -> str:
     """Method labels carry parentheses and underscores; targets carry both."""
     return (str(text).replace("\\", r"\textbackslash{}")
@@ -1769,9 +1969,11 @@ def cmd_tables(args) -> None:
     file, write `\\HeadlineRatioRange` instead of `1.7--15.2`, and the abstract
     cannot disagree with the table, because there is only one source.
     """
-    rows = budget_runs(args.out)
+    rows = budget_runs(args.out, arm=args.arm)
     if not rows:
-        raise SystemExit("no budget results in " + args.out)
+        available = sorted({r["arm"] for r in budget_runs(args.out)})
+        raise SystemExit(f"no budget results for arm {args.arm!r} in "
+                         f"{args.out}; arms present: {available}")
 
     os.makedirs(args.tex, exist_ok=True)
     column = "distinct_at_cutoff" if not args.raw_counts else "distinct"
@@ -1861,9 +2063,11 @@ def cmd_tables(args) -> None:
          if not args.raw_counts else "distinct verified designs reported"),
     ]
 
+    taken: set = set()
+    heads = [stats["method"].partition(" (")[0] for stats in pairs]
     for stats in pairs:
-        key = "".join(word.capitalize() for word in
-                      re.findall(r"[A-Za-z]+", stats["method"].split(" (")[0]))
+        head = stats["method"].partition(" (")[0]
+        key = macro_key(stats["method"], taken, qualify=heads.count(head) > 1)
         macros.append((rf"\{key}Wins", f"{stats['wins']}/{stats['targets']}"))
         macros.append((rf"\{key}SignP", f"{stats['sign_test_p']:.3f}"))
         if "ratio_median" in stats:
@@ -1874,6 +2078,11 @@ def cmd_tables(args) -> None:
         if stats["reference_zero_targets"]:
             macros.append((rf"\{key}ReferenceZeroTargets",
                            f"{stats['reference_zero_targets']}"))
+
+    duplicates = [n for n, _ in macros if [m for m, _ in macros].count(n) > 1]
+    if duplicates:
+        raise SystemExit(f"refusing to write duplicate macros, which would "
+                         f"break the LaTeX build: {sorted(set(duplicates))}")
 
     body = [f"% Reference method for every paired macro: "
             f"{args.reference}\n"]
@@ -2043,9 +2252,23 @@ def main() -> None:
                           "Slurm array, size it from --list")
     sub.add_argument("--list", action="store_true",
                      help="print the (target, seed) grid and exit")
-    sub.add_argument("--methods", nargs="*",
-                     default=list(R.CANDIDATE_GENERATORS)
-                     + ["samfeo", "gflownet_training", "gflownet_inference"])
+    # choices=, because a misspelt method is otherwise skipped in silence:
+    # `--methods ... adaptive` (the key is adaptive_walk) would drop that
+    # method from every cell of a hundred-job array, and the loss would only
+    # surface in the analysis, after the compute was spent.
+    # The external comparators are in GENERATOR_LABELS but not in
+    # CANDIDATE_GENERATORS, because they are subprocesses rather than
+    # in-process samplers -- they still have to be offerable here.
+    all_methods = (list(R.CANDIDATE_GENERATORS) + list(R.EXTERNAL_METHODS)
+                   + ["gflownet_training", "gflownet_inference"])
+    # LEARNA needs a legacy TF 1.4 environment that is not part of this
+    # project's, so it is selectable but off by default rather than failing
+    # every run that does not ask for it.
+    sub.add_argument("--methods", nargs="*", choices=all_methods,
+                     metavar="METHOD",
+                     default=[m for m in all_methods
+                              if m not in ("learna", "meta-learna")],
+                     help="methods to run; choices: " + ", ".join(all_methods))
     R.add_gflownet_args(sub)
 
     sub = add("sweep", cmd_sweep, "many targets x many seeds (Slurm array)")
@@ -2081,6 +2304,10 @@ def main() -> None:
     sub = add("compare", cmd_compare, "paired cross-method comparison")
     sub.add_argument("--reference", default="adaptive walk (local search)",
                      help="method to pair every other one against, by label")
+    sub.add_argument("--arm", default="main",
+                     help="which campaign arm to analyse: main, cpuparity, "
+                          "markov, ... (a run's --tag names its arm). Arms "
+                          "share method labels and must never be pooled")
     sub.add_argument("--diversity-n", type=int, default=50,
                      help="sample size at which diversity is compared; a "
                           "method that never found this many is reported as "
@@ -2096,6 +2323,10 @@ def main() -> None:
                      help="the method the crossover claim is about")
     sub.add_argument("--reference", default="Boltzmann (RNARedPrint)",
                      help="the method it is claimed to cross over against")
+    sub.add_argument("--arm", default="main",
+                     help="which campaign arm to analyse: main, cpuparity, "
+                          "markov, ... (a run's --tag names its arm). Arms "
+                          "share method labels and must never be pooled")
     sub.add_argument("--holdout", nargs="*", default=None,
                      help="targets to hold out; default is a fixed "
                           "deterministic split, never redrawn per run")
@@ -2107,6 +2338,10 @@ def main() -> None:
     sub = add("tables", cmd_tables, "write the paper's tables and prose numbers")
     sub.add_argument("--tex", default="paper/generated",
                      help="directory for the generated .tex files")
+    sub.add_argument("--arm", default="main",
+                     help="which campaign arm to analyse: main, cpuparity, "
+                          "markov, ... (a run's --tag names its arm). Arms "
+                          "share method labels and must never be pooled")
     sub.add_argument("--reference", default="SAMFEO (Zhou et al. 2023)",
                      help="method every paired statistic is measured against")
     sub.add_argument("--raw-counts", action="store_true")

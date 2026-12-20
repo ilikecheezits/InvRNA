@@ -12,7 +12,9 @@
 #
 # PY overrides the interpreter: `make analysis PY=~/.conda/envs/rnagfn/bin/python`
 
-PY      ?= python
+# python3, not python: many systems (macOS included) ship no bare `python`,
+# and the failure is an unhelpful "No such file or directory" from make.
+PY      ?= python3
 OUT     ?= results
 CSV     ?= csv
 FIGS    ?= figures
@@ -41,6 +43,21 @@ campaign:
 	@echo "Submit with:"
 	@echo "  sbatch -J invrna-budget --array=0-<N> gpu.sbatch budget \\"
 	@echo "         --seconds $(SECONDS) --seeds $(SEEDS) --max-length 200"
+	@echo
+	@echo "  # hardware-parity arm: the policy on CPU, like every baseline."
+	@echo "  sbatch -J invrna-budget-cpu --array=0-<N> cpu.sbatch budget \\"
+	@echo "         --seconds $(SECONDS) --seeds $(SEEDS) --max-length 200 \\"
+	@echo "         --device cpu --tag cpuparity"
+	@echo
+	@echo "  # fallback/mechanism arm -- RUN THIS IN THE SAME ALLOCATION."
+	@echo "  # If the headline comparison does not favour the policy, this is"
+	@echo "  # the only remaining contribution, and collecting it later means"
+	@echo "  # waiting for compute a second time."
+	@echo "  sbatch -J invrna-budget-w1 --array=0-<N> gpu.sbatch budget \\"
+	@echo "         --seconds $(SECONDS) --seeds $(SEEDS) --max-length 200 \\"
+	@echo "         --attention-window 1 --methods gflownet_training \\"
+	@echo "         --tag markov"
+	@echo
 	@echo "  sbatch -J invrna-eterna --array=0-9 cpu.sbatch eterna \\"
 	@echo "         --method gflownet_training --seconds 120"
 	@echo "  sbatch -J invrna-hit --array=0-7 cpu.sbatch hitrate --n-samples 20000"
@@ -55,8 +72,12 @@ verify:
 compare: verify
 	$(PY) run.py compare --out $(OUT) --reference "$(REF)"
 
+# Allowed to fail: before `hitrate` has run there is no independent
+# difficulty estimate, and crossover is right to refuse rather than read
+# difficulty off the comparison. "Error 1 (ignored)" here means "not yet",
+# not "broken" -- the line above it says which.
 crossover: verify
-	-$(PY) run.py crossover --out $(OUT)
+	-$(PY) run.py crossover --out $(OUT) --arm main
 
 tables: verify
 	$(PY) run.py tables --out $(OUT) --tex $(TEX) --reference "$(REF)"
