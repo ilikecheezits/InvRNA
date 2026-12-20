@@ -1,5 +1,9 @@
 # Getting this published: what is done, what needs compute
 
+> **Running the campaign?** Start with `CLUSTER-RUNBOOK.md`, which is the
+> step-by-step entry point. This file is the reviewer-facing companion: what
+> will be asked for, and what answers it.
+
 Worked through from `InvRNA-Benchmark-Review.md`. Everything in **Done** is in
 the repository and tested; everything in **Needs compute** is wired up and
 waiting for a machine.

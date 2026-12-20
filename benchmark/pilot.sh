@@ -3,7 +3,7 @@
 #
 #   bash benchmark/pilot.sh [seconds] [outdir]
 #
-# Four targets, one seed, a short budget. It is not a scientific result and
+# Four targets, two seeds, a short budget (default 60s per method). It is not a scientific result and
 # must not be reported as one -- it exists to catch the things that waste a
 # whole allocation: a comparator that is not installed, an output file that
 # two array cells overwrite, a method that overruns its budget, a solution
@@ -18,7 +18,9 @@ cd "$here"
 
 seconds="${1:-60}"
 out="${2:-results/pilot}"
-PY="${RNAGFN_PY:-python}"
+# python3, not python: many systems ship no bare `python`, and the failure
+# is an unhelpful "command not found" after the pilot has already started.
+PY="${RNAGFN_PY:-python3}"
 
 targets=(junction_d4_s3 junction_d5_s5 taneda_8 taneda_26)
 methods=(uniform boltzmann rnainverse adaptive_walk samfeo)
