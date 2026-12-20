@@ -34,10 +34,19 @@ $PY -c "import rnagfn, RNA" 2>/dev/null || {
   exit 1
 }
 
+# How an array task identifies itself depends on the subcommand: hitrate and
+# eterna split a fixed list into shards, while budget and sweep enumerate a
+# (target, seed) grid and take one cell. Appending the wrong one is an
+# argparse error at submission time, after the queue wait.
 ARGS=("$@")
 if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
-  ARGS+=(--shard "$SLURM_ARRAY_TASK_ID"
-         --n-shards "${RNAGFN_NSHARDS:-${SLURM_ARRAY_TASK_COUNT:-1}}")
+  case "${1:-}" in
+    budget|sweep)
+      ARGS+=(--task-id "$SLURM_ARRAY_TASK_ID") ;;
+    *)
+      ARGS+=(--shard "$SLURM_ARRAY_TASK_ID"
+             --n-shards "${RNAGFN_NSHARDS:-${SLURM_ARRAY_TASK_COUNT:-1}}") ;;
+  esac
 fi
 
 echo "[*] $(hostname)  cpus=${SLURM_CPUS_PER_TASK:-?}  run.py ${ARGS[*]}"

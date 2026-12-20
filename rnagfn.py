@@ -97,6 +97,20 @@ class GFlowNetConfig:
     n_layers: int = 3
     attention_window: int | None = None   # None = full causal; 1 = Markov
 
+    # "auto" takes the GPU when there is one. Set "cpu" to run the policy on
+    # the same hardware as every other method: a wall-clock comparison in
+    # which only one method gets an accelerator measures the accelerator as
+    # much as the method, and that is the first thing a reader will ask about.
+    # The campaign reports both, and each result file records which was used.
+    device: str = "auto"
+
+    def resolved_device(self):
+        import torch
+
+        if self.device == "auto":
+            return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        return torch.device(self.device)
+
     def replace(self, **changes) -> "GFlowNetConfig":
         return GFlowNetConfig(**{**asdict(self), **changes})
 
@@ -1014,10 +1028,25 @@ def diversity_at_n(sequences, n: int, repeats: int = 20,
             "std": float(np.std(scores))}
 
 
-def batch_durations(batch_ends: list[tuple[float, int]]) -> list[float]:
-    """How long each individual batch took, from cumulative end times."""
+def batch_durations(result: dict) -> list[float]:
+    """Mean seconds per batch, between consecutive recorded batch ends.
+
+    Takes the whole result, not a bare `batch_ends` list, because the
+    timeline is THINNED: once it grows past its cap, every second entry is
+    dropped and `batch_ends_stride` doubles. Differencing a thinned list
+    gives gaps that each span `stride` batches, so the naive version of this
+    function silently returned durations too large by that factor. Dividing
+    by the stride is the whole reason the stride is recorded.
+
+    For the extremes, prefer the values the harness measured as it ran --
+    `first_batch_seconds` and `slowest_batch_seconds` -- which are taken from
+    every batch rather than from the thinned sample.
+    """
+    batch_ends = result.get("batch_ends", [])
+    stride = max(1, int(result.get("batch_ends_stride", 1)))
     starts = [0.0] + [end for end, _ in batch_ends[:-1]]
-    return [end - start for (end, _), start in zip(batch_ends, starts)]
+    return [(end - start) / stride
+            for (end, _), start in zip(batch_ends, starts)]
 
 
 def solutions_at(result: dict, cutoff: float) -> int:

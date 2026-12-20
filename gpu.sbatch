@@ -46,9 +46,18 @@ if not torch.cuda.is_available():
 print(f"[*] CUDA ok: {torch.cuda.get_device_name(0)}")
 PYCHK
 
+# budget and sweep take one cell of a (target, seed) grid; anything else run
+# here shards a list. Matching cpu.sbatch so a job line can move between the
+# two partitions unchanged.
 ARGS=("$@")
 if [[ -n "${SLURM_ARRAY_TASK_ID:-}" ]]; then
-  ARGS+=(--task-id "$SLURM_ARRAY_TASK_ID")
+  case "${1:-}" in
+    budget|sweep)
+      ARGS+=(--task-id "$SLURM_ARRAY_TASK_ID") ;;
+    *)
+      ARGS+=(--shard "$SLURM_ARRAY_TASK_ID"
+             --n-shards "${RNAGFN_NSHARDS:-${SLURM_ARRAY_TASK_COUNT:-1}}") ;;
+  esac
 fi
 
 echo "[*] $(hostname)  cpus=${SLURM_CPUS_PER_TASK:-?}  run.py ${ARGS[*]}"

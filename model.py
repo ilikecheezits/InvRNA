@@ -15,6 +15,8 @@ becomes an attention window of 1 rather than a second model class.
 """
 from __future__ import annotations
 
+import sys
+
 import numpy as np
 import torch
 import torch.nn as nn
@@ -168,12 +170,20 @@ class TrajectoryBalanceTrainer:
 
     def __init__(self, policy: DesignPolicy, cfg: GFlowNetConfig,
                  device=None, workers: int | None = None,
-                 use_amp: bool | None = None, progress: bool = True):
-        self.device = device or get_device()
+                 use_amp: bool | None = None, progress: bool | None = None):
+        # The config's device wins when the caller did not force one, so a
+        # CPU-parity run is a flag on the command line rather than an edit.
+        self.device = device or cfg.resolved_device()
+        if self.device.type == "cuda":
+            torch.backends.cuda.matmul.allow_tf32 = True
+            torch.backends.cudnn.allow_tf32 = True
         self.policy = policy.to(self.device)
         self.cfg = cfg
         self.workers = workers
-        self.progress = progress
+        # A tqdm bar redrawing into a Slurm .out file produces thousands of
+        # lines nobody reads and hides the lines that matter, so it defaults
+        # to on at a terminal and off in a job.
+        self.progress = (sys.stderr.isatty() if progress is None else progress)
 
         self.contexts: dict[str, PlanContext] = {}
         self.oracles: dict[str, FoldingOracle] = {}

@@ -70,6 +70,26 @@ crossover check (§6) and never for tuning.
 Training-included and pretrained numbers are reported in separate rows and
 never averaged together.
 
+## 3a. Hardware parity
+
+The GFlowNet trains on a GPU; every other method is CPU-only. A wall-clock
+comparison in which one method has an accelerator and the rest have cores
+measures the accelerator as much as the method, and it is the first thing a
+reader will ask about.
+
+So the comparison is run as two arms, and both are reported:
+
+* **Practitioner arm** (primary): each method on the hardware it would
+  actually be run on --- GPU for the policy, CPU for the rest. This is the
+  honest answer to "which should I use this afternoon?", and the asymmetry is
+  stated wherever the numbers appear.
+* **Parity arm**: `--device cpu`, the policy on the same CPU node as the
+  baselines. This is the answer to "is the method better, or is the GPU?"
+
+Each result file records the device the policy used. A claim that survives
+only the practitioner arm is a claim about hardware access, and the paper
+says so rather than leaving a reviewer to find it.
+
 ## 4. Replication
 
 Five independent seeds per (target, method). `run.py budget --list` prints the
@@ -121,19 +141,54 @@ count, GPU, and the full argument list. In addition:
 * `run.py smoke` asserts each defect the review found — shared cache, batch
   override, missing uMFE check — as a test that fails if it returns.
 
-## 8. If SAMFEO wins
+## 8. What each outcome costs
 
-Decided in advance, so the conclusion is not chosen after seeing the numbers:
+Decided in advance, so the conclusion is not chosen after seeing the numbers.
+The column that matters is the last one: almost every outcome is a **writing**
+problem, not a compute problem, provided all four campaign arms (main, CPU
+parity, window-1 ablation, hitrate) were collected together.
 
-| Result | What goes in the paper |
-|---|---|
-| SAMFEO yields more, InvRNA more diverse at equal n | A trade-off, quantified both ways |
-| SAMFEO leads overall, InvRNA on a subclass | Both; the subclass labelled exploratory unless it was predicted, and tested on fresh targets |
-| InvRNA leads only without training cost | Reframe around repeated design for one target; include training cost in the break-even |
-| Differences swamped by run variance | Inconclusive; show the spread, declare no winner |
-| SAMFEO wins throughout | Say so. Drop the superiority claim; the contribution has to be the mechanism question in §9, or there isn't one |
+| # | What the data shows | What the paper becomes | New runs? |
+|---|---|---|---|
+| 1 | Policy leads SAMFEO on yield in both hardware arms; diversity holds; crossover survives held-out | The full claim, as drafted | **No** |
+| 2 | Leads on GPU, loses at CPU parity | Same result, scope narrowed: an advantage for practitioners with a GPU, stated as such wherever the numbers appear | **No** --- both arms already collected |
+| 3 | Leads on yield; diversity equal or worse | Yield claim only; diversity demoted from a claim to a reported measurement | **No** |
+| 4 | Loses on yield; leads diversity at equal n | A characterised trade-off: what the diversity buys and what it costs in designs | **No** |
+| 5 | Crossover fails the held-out test | Out of the abstract; kept as an exploratory observation with the failure reported | **No** |
+| 6 | Everything within noise | A benchmark paper: the corrected harness, the protocol, and the finding that the earlier advantage does not survive cache isolation and replication | **No** |
+| 7 | SAMFEO leads throughout, but window-1 loses to full history on hard targets | A mechanism paper: long-range context is what helps, measured with training cost charged | **No** --- *if the ablation arm ran* |
+| 8 | SAMFEO leads throughout and the ablation is null | An honest negative result. Workshop, preprint or project write-up; not a methods paper | **No** |
+| 9 | Some targets return zero for every method | Kept in the analysis as failures, reported as such | **No** |
+| 10 | The policy wins only on a subclass noticed *after* looking | Labelled exploratory, and not claimed | **Yes** --- fresh targets, or drop the claim |
+| 11 | Per-target medians swing so widely that nothing separates | Inconclusive; cannot be written up as it stands | **Yes** --- more seeds |
+| 12 | SAMFEO fails or times out on long targets | Blocked | **Yes** --- debugging, then re-run those cells |
+
+Rows 11 and 12 are the only ones that can force a second allocation, and both
+are detectable in the pilot, before the campaign is submitted. That is what
+the pilot is for: if two seeds already disagree wildly at a short budget, raise
+the seed count *then*, not after a hundred jobs.
+
+Row 10 is the one to be disciplined about. A subgroup discovered after the fact
+is a hypothesis, not a finding, however good it looks.
+
+Two asks can only arrive after submission, and neither is worth pre-empting:
+a second energy model (everything here is ViennaRNA) and LEARNA (the adapter
+ships, the legacy environment does not).
 
 ## 9. The fallback that is worth running either way
+
+**Run it in the same allocation as the main campaign.** This is the single
+most consequential scheduling decision in the plan. If the headline comparison
+does not favour the policy, this arm is the remaining contribution --- and if
+it was not collected alongside, the paper stalls waiting for compute a second
+time. It is one method on the frozen targets (`--attention-window 1
+--methods gflownet_training --tag markov`), so it costs a fraction of the main
+campaign and converts the worst-case outcome from "wait months" into
+"rewrite the framing".
+
+The window-1 policy is labelled `GFlowNet window-1 (...)` in every result
+file, so it is never pooled with the full-history arm.
+
 
 Does full generation history actually help on hard targets, once training cost
 is counted, compared with the window-1 (Markov) variant? That question is
