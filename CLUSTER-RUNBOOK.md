@@ -25,6 +25,26 @@ one method on the same targets, so it is cheap. Do not defer it.
 
 ## 1. Pre-flight (about an hour, do not skip)
 
+**Why this step exists.** Everything in this repository was developed and
+tested on a laptop with no GPU and no SAMFEO checkout. Two paths therefore
+reached the cluster **never having been executed**:
+
+* **The GPU path.** torch ran CPU-only locally, so `cfg.resolved_device()`
+  has never returned a CUDA device in anger, and no policy has trained on a
+  GPU here. The code paths are exercised (the smoke test trains a policy, and
+  a CPU-parity run uses the same code with `--device cpu`), but CUDA itself
+  is unverified.
+* **SAMFEO actually running.** The adapter is tested against its own
+  self-test, and its absence is handled gracefully, but no SAMFEO subprocess
+  has ever been launched from this harness.
+
+Everything else is tested: the smoke test passes in two environments, 45 unit
+and edge-case assertions pass, a two-arm dress rehearsal produced correctly
+separated results, and the paper builds against generated macros.
+
+So this step is not a formality. It is where those two unknowns are resolved,
+in the first hour, rather than after the allocation has been spent.
+
 ```bash
 # a. Fetch the headline comparator. It is not vendored.
 tools/fetch_samfeo.sh            # clones and pins shanry/SAMFEO into $RNAGFN_DATA
