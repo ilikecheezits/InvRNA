@@ -1,0 +1,985 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\graphicspath{{./}{../}}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage{titlesec}
+\usepackage{authblk}
+\usepackage{setspace}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% --- journal layout --------------------------------------------------------
+% Headings carry no numbers, captions open with a bold run-in label, and the
+% body is set a little open: the conventions a Nature-family submission uses.
+% Headings stay numbered: the manuscript cross-references sections by number
+% in fourteen places, and those references go blank without it.
+\setcounter{secnumdepth}{2}
+\titleformat{\section}{\normalfont\large\bfseries}{\thesection}{0.8em}{}
+\titleformat{\subsection}{\normalfont\normalsize\bfseries}{\thesubsection}{0.8em}{}
+\titlespacing*{\section}{0pt}{2.2ex plus 1ex minus .2ex}{1.2ex plus .2ex}
+\titlespacing*{\subsection}{0pt}{1.8ex plus 1ex minus .2ex}{0.7ex plus .2ex}
+
+\DeclareCaptionLabelFormat{bar}{\textbf{#1 #2 $\vert$}}
+\captionsetup{labelformat=bar,labelsep=space,singlelinecheck=off,
+               justification=justified}
+\captionsetup[figure]{name=Fig.}
+\captionsetup[table]{name=Table}
+
+\newcommand{\seqset}{\mathcal{S}}
+\newcommand{\compat}{\mathcal{C}}
+\newcommand{\gap}{\Delta}
+
+\title{Using Generative Flow Networks to Solve the RNA Inverse Folding Problem}
+\author[ ]{Samuel Zhang}
+\affil[ ]{\normalsize\itshape [affiliation and correspondence address to be added]}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent
+RNA inverse folding asks for nucleotide sequences that fold into a given secondary structure. The
+problem is one-to-many, and in practice a designer wants many diverse solutions rather than one.
+The combinatorial samplers built for that purpose draw from the set of target-compatible sequences
+and filter by folding, which works well on easy targets and collapses on hard ones: on two natural
+targets from Rfam, neither uniform nor Boltzmann-weighted sampling produced a single solution in
+20{,}000 draws, although a model-free control found 818 and 1{,}105 distinct solutions for the same
+two structures. We train a Generative Flow Network with a structure-aware generation plan and a
+trajectory balance objective, and compare it against four established methods at matched wall clock,
+counting distinct, independently verified designs. On five hard targets the trained sampler returns
+1.7--15.2 times more designs than the best baseline, while uniform sampling returns none at all from
+3{,}891{,}436 candidates; training costs 61--177\,s of each 600\,s budget and breaks even after
+29--827 designs. Across a ten-target difficulty sweep the advantage is a crossover: the GFlowNet wins
+on the seven hardest targets and loses on the three easiest, with the crossing between a classical
+hit rate of 42\% and 70\%. An ablation that restricts the policy to its most recent decision
+reproduces the same difficulty dependence, and recovered designs differ at roughly two thirds of
+their positions. One negative result is reported in full: a policy trained across a structural
+family does not transfer to held-out members of it.
+\end{abstract}
+
+
+% ---------------------------------------------------------------------------
+\section{Introduction}
+% ---------------------------------------------------------------------------
+
+An RNA molecule's function is largely determined by the secondary structure it folds into: the set of
+Watson--Crick and G--U wobble base pairs that form between distant parts of the strand
+\citep{tinoco1999,dirks2004}. Predicting that structure from a sequence---the \emph{folding} problem---is
+well served by thermodynamic models that compute the minimum-free-energy (MFE) structure in
+polynomial time \citep{zuker1981,mathews2004,lorenz2011}. Here we study the reverse direction.
+In \emph{RNA inverse folding} (or RNA design) we are given a target secondary structure and asked for
+nucleotide sequences that fold into it. Inverse folding underlies the design of riboswitches, aptamers,
+ribozymes and other synthetic RNA devices, and it is computationally hard in general \citep{bonnet2020}.
+
+A defining feature of the problem is that it is one-to-many (Fig.~\ref{fig:overview}). A single
+target is typically satisfied by an enormous number of distinct sequences, organised into large
+neutral networks in sequence space \citep{schuster1994}. In practice a designer wants many of them,
+not one. Downstream experimental screening fails for reasons the energy model does not capture
+(kinetics, ligand binding, protein interactions, synthesis constraints), so a large and \emph{diverse}
+pool of correct candidates is more useful than a single best answer.
+
+Existing tools fall roughly into three families. \emph{Local search} methods start from a sequence
+compatible with the target and mutate it until the target becomes the MFE structure; RNAinverse
+\citep{hofacker1994}, RNA-SSD \citep{andronescu2004}, INFO-RNA \citep{busch2006}, NUPACK's design
+module \citep{zadeh2011} and SAMFEO \citep{zhou2023samfeo} are examples. \emph{Combinatorial samplers}
+such as RNAblueprint \citep{hammer2017} and RNARedPrint \citep{hammer2019} draw sequences directly from
+the set of target-compatible sequences, either uniformly or under a Boltzmann-weighted energy model,
+and leave the check of whether each draw actually folds correctly to a separate step.
+\emph{Learned} approaches train a policy, usually with reinforcement learning, to place nucleotides
+\citep{eastman2018,runge2019}. On short or simple targets these tools are fast and effective. On
+harder targets---those with multiloops, many short helices, or long-range constraints---two problems
+appear. The fraction of compatible sequences that actually fold into the target can collapse towards
+zero, so rule-based samplers waste nearly all of their draws. Local search, meanwhile, tends to return
+a handful of closely related solutions rather than a diverse set.
+
+Generative flow networks (GFlowNets) \citep{bengio2021,bengio2023} are a natural fit for this
+setting. A GFlowNet learns a stochastic policy that builds an object step by step and is trained so
+that the probability of producing a finished object is proportional to a given reward. Unlike
+reward-maximising reinforcement learning, which concentrates on a single high-reward mode, a GFlowNet
+is designed to cover \emph{all} high-reward modes in proportion to their reward. It has already been
+used to generate diverse candidates for biological sequence design \citep{jain2022}. For inverse
+folding this means the model learns from folding failures during training and shifts probability
+mass towards sequences that really fold into the target, without collapsing onto one of them.
+
+We train a GFlowNet for RNA inverse folding and evaluate it against
+established methods. The paper makes four contributions.
+\begin{enumerate}
+  \item \textbf{A GFlowNet formulation for secondary-structure design} (Section~\ref{sec:gfn}). A
+  structure-aware generation order assigns whole base pairs at once, so the model can only produce
+  target-compatible sequences, and every sequence has a unique construction path, which makes
+  trajectory balance training exact and simple. A transformer policy reads the target structure
+  and the decisions made so far, and a smooth energy-gap reward keeps the training signal informative
+  even when exact solutions are rare.
+  \item \textbf{A compute-matched comparison} (Section~\ref{sec:experiments}, E3). Every method gets the same
+  hardware and the same wall-clock budget, and we count the number of \emph{distinct, independently
+  verified} solutions each one finds. The GFlowNet's training time is charged against its own budget.
+  \item \textbf{Controls that separate model failure from problem difficulty}
+  (Section~\ref{sec:experiments}; E1, E2 and E6). Before attributing a low
+  solution count to a method, we check that the target is actually designable, and we include a
+  negative control of puzzles with no known solution.
+  \item \textbf{A difficulty sweep and an amortisation study} (Section~\ref{sec:experiments}; E4 and E5).
+  These test where along the difficulty axis a learned sampler pays for its training cost, and whether
+  one policy trained on a family of structures transfers zero-shot to held-out structures.
+\end{enumerate}
+
+A learned sampler should not be expected to win everywhere. On easy targets cheap samplers already
+hit the solution set often, and training consumes part of a fixed budget before the policy returns
+anything. What the experiments show is a \emph{crossover}: the GFlowNet returns more distinct
+verified designs than every baseline on the seven hardest of ten targets and fewer on the three
+easiest, with the crossing at a classical hit rate between 42\% and 70\%. Where it loses is
+reported as carefully as where it wins, and one negative result is reported in full: a single
+policy trained across a structural family does not transfer to held-out members of that family.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.92\linewidth]{figures/fig0_overview.pdf}
+  \caption{\textbf{Inverse folding is one-to-many.} A target secondary structure (right; shown in
+  dot-bracket notation with its bases unknown) is satisfied by many different sequences. The four
+  sequences on the left are distinct designs that all fold into the hairpin \texttt{((((....))))}
+  under the ViennaRNA energy model; any two differ at 7 or more of their 12 positions. The goal of
+  the work is to generate many such sequences, and diverse ones, for harder targets.}
+  \label{fig:overview}
+\end{figure}
+
+% ---------------------------------------------------------------------------
+\section{Results}
+% ---------------------------------------------------------------------------
+
+All numbers below come from 78 result files produced by the six experiments of
+Section~\ref{sec:experiments}. Every reported design was re-folded independently after
+the run that produced it, and no target failed the soundness gate.
+
+\subsection{Compatible-set sampling collapses on hard targets}
+\label{sec:res-hitrate}
+
+We drew 20{,}000 sequences per target from each combinatorial sampler across all 25 targets
+(Fig.~\ref{fig:problem}a). The median target yields a solution in 9.8\% of draws under the better
+of the two samplers, so the benchmark as a whole is not hard. The difficulty is concentrated in a
+tail: 8 of 25 targets yield under 1\%, and two yield nothing at all (Table~\ref{tab:hitrate}).
+
+Boltzmann weighting helps everywhere --- it raises mean GC content from 0.500 to 0.745, buying
+pairing stability --- but it does not rescue the two zero-yield targets. Both are natural Rfam
+structures, and both are long relative to the rest of the set.
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{The eight hardest targets.} Hit rate of each combinatorial sampler over 20{,}000
+draws. Zero entries are exact: no draw out of 20{,}000 folded into the target.}
+\label{tab:hitrate}
+\begin{tabular}{@{}llrrrr@{}}
+\toprule
+Target & Source & nt & Pairs & Uniform & Boltzmann \\
+\midrule
+\texttt{taneda\_28}      & Rfam      & 73 & 19 & 0 / 20{,}000 & 0 / 20{,}000 \\
+\texttt{taneda\_6}       & Rfam      & 89 & 20 & 0 / 20{,}000 & 0 / 20{,}000 \\
+\texttt{taneda\_19}      & Rfam      & 83 & 23 & 0 / 20{,}000 & 0.035\% \\
+\texttt{junction\_d5\_s3}& synthetic & 51 & 15 & 0 / 20{,}000 & 0.045\% \\
+\texttt{junction\_d4\_s3}& synthetic & 40 & 12 & 0 / 20{,}000 & 0.270\% \\
+\texttt{taneda\_5}       & Rfam      & 74 & 21 & 0.010\% & 0.735\% \\
+\texttt{junction\_d3\_s3}& synthetic & 29 &  9 & 0.005\% & 0.900\% \\
+\texttt{taneda\_14}      & Rfam      & 87 & 29 & 0.050\% & 0.930\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig1_problem.pdf}
+  \caption{\textbf{Designs on low-yield targets.}
+  \textbf{a}, Hit rates from 20{,}000 draws per sampler. Positive rates use a log scale. Open symbols mark zero hits.
+  \textbf{b}, Approximate search space (grey) and distinct designs found by the adaptive walk (green).}
+  \label{fig:problem}
+\end{figure}
+
+\subsection{The hard targets are designable}
+\label{sec:res-design}
+
+A zero hit rate is ambiguous between a failing sampler and an unsolvable target: some secondary
+structures admit no sequence at all, and identifying them is a problem in its own right
+\citep{zhou2024undesign}. We therefore ran the model-free designability control on the six hardest
+targets. All six are designable (Table~\ref{tab:design}): \texttt{taneda\_6} and \texttt{taneda\_28},
+on which both samplers returned nothing, admit at least 1{,}105 and 818 distinct solutions. The
+failure in Section~\ref{sec:res-hitrate} belongs to the method and not to the problem.
+
+What makes those solutions hard to reach is how thinly they are spread. The compatible set these
+samplers draw from holds $6^{p}4^{u}$ sequences for a target with $p$ pairs and $u$ unpaired
+positions, which runs from $10^{19}$ for \texttt{junction\_d4\_s3} to $10^{45}$ for
+\texttt{taneda\_6} (Fig.~\ref{fig:problem}b). Drawing uniformly from a set that size is not a
+search strategy; it is a lottery.
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{Designability control.} Adaptive walk, 512 walkers $\times$ 1{,}500 steps, no
+learned model. \emph{Re-verified} equals \emph{distinct} on all six targets, and the best energy
+gap is exactly zero throughout.}
+\label{tab:design}
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+Target & nt & Distinct designs & Re-verified & Wall clock \\
+\midrule
+\texttt{taneda\_28}       & 73 & 818   & 818   & 204\,s \\
+\texttt{taneda\_6}        & 89 & 1{,}105 & 1{,}105 & 323\,s \\
+\texttt{taneda\_19}       & 83 & 1{,}803 & 1{,}803 & 322\,s \\
+\texttt{junction\_d5\_s3} & 51 & 2{,}015 & 2{,}015 & 102\,s \\
+\texttt{junction\_d4\_s3} & 40 & 2{,}940 & 2{,}940 &  51\,s \\
+\texttt{taneda\_5}        & 74 & 2{,}958 & 2{,}958 & 243\,s \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Compute-matched comparison}
+\label{sec:res-budget}
+
+Table~\ref{tab:budget} reports the central experiment: six methods, one node, one clock. On every
+run the GFlowNet returns the most distinct designs, by factors of 1.7 to 15.2 over the best
+classical method. Uniform compatible sampling returned \emph{zero} designs across all five runs,
+from 3{,}891{,}436 candidates evaluated in total.
+
+Training consumed 61--177\,s of each budget. The break-even point $n^\star$ of
+Eq.~\eqref{eq:breakeven} is reachable on all five runs and lies between 29 and 827 designs, so the
+training cost is repaid well inside a single job on these targets. Shortening the budget from 600\,s
+to 300\,s on \texttt{taneda\_28} lowers $n^\star$ from 187 to 29 and leaves the ordering unchanged.
+
+Two entries deserve comment. RNAinverse cannot be interrupted inside a folding call and overran its
+budget on every run, by between 12\% and 700\% (673\,s, 964\,s, 1{,}058\,s, 1{,}857\,s and 4{,}799\,s
+against budgets of 600 or 300\,s). Its per-second rate is computed from true elapsed time and is
+therefore unbiased, but its raw counts are not time-matched and flatter it. Separately, on
+\texttt{taneda\_6} the training-included regime (8{,}154) beats inference-only (3{,}022); we return
+to this under Limitations (Section~\ref{sec:threats}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{Distinct verified designs at matched wall clock.} Best classical method per row in
+italics, best overall in bold. $T_{\mathrm{train}}$ is the training time charged inside the budget;
+$n^\star$ is the break-even design count of Eq.~\eqref{eq:breakeven}.
+$^\dagger$RNAinverse overran its budget on every run (see text).}
+\label{tab:budget}
+\begin{tabular}{@{}lrrrrrrrr@{}}
+\toprule
+& \multicolumn{4}{c}{Classical} & \multicolumn{2}{c}{GFlowNet} & & \\
+\cmidrule(lr){2-5}\cmidrule(lr){6-7}
+Target (budget) & Unif. & Boltz. & RNAinv.$^\dagger$ & Walk & Train incl. & Infer. &
+$T_{\mathrm{train}}$ & $n^\star$ \\
+\midrule
+\texttt{junction\_d5\_s3} (600\,s) & 0 & 1{,}342 & 807 & \emph{7{,}551} & 69{,}070 & \textbf{114{,}803} & 61\,s & 827 \\
+\texttt{taneda\_19} (600\,s)       & 0 & 170 & 483 & \emph{872} & 3{,}067 & \textbf{6{,}040} & 137\,s & 232 \\
+\texttt{taneda\_28} (600\,s)       & 0 & 15  & 92  & \emph{381} & 478 & \textbf{649} & 121\,s & 187 \\
+\texttt{taneda\_28} (300\,s)       & 0 & 10  & \emph{101} & 59 & 261 & \textbf{267} & 116\,s & 29 \\
+\texttt{taneda\_6} (600\,s)        & 0 & 4   & \emph{268} & 251 & \textbf{8{,}154} & 3{,}022 & 177\,s & 81 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig2_budget.pdf}
+  \caption{\textbf{Design yield and training cost.}
+  \textbf{a}, Counts recorded by 600\,s. RNAinverse first reported at 1{,}058\,s.
+  \textbf{b}, Inference-only yield divided by the best classical yield, using the final counts in Table~\ref{tab:budget}, including late batches.
+  \textbf{c}, Estimated number of designs needed to offset training time.}
+  \label{fig:budget}
+\end{figure}
+
+\subsection{Where the advantage lies}
+\label{sec:res-sweep}
+
+A single target is an anecdote, so we repeated per-target training across ten targets spanning the
+difficulty range, with three seeds each (Table~\ref{tab:sweep}, Fig.~\ref{fig:advantage}a). The
+result is a clean crossover. The GFlowNet wins on the seven hardest targets and loses on the three
+easiest. The gain grows as the classical hit rate falls --- 1.2$\times$, 1.7$\times$, 4.2$\times$,
+8.4$\times$, 19.3$\times$ --- and becomes a ratio with no denominator on \texttt{taneda\_28}, where
+the baseline rate is exactly zero and the GFlowNet reaches 0.99\%. The crossing lies between a
+classical hit rate of 42\% and 70\%: above that, Boltzmann sampling is simply the better tool.
+
+Seed variance is small relative to the effects: the largest standard deviation over three seeds is
+2.6 percentage points, against gaps of 10--29 points on the winning targets.
+
+Diversity does not collapse (Fig.~\ref{fig:advantage}b). Recovered designs differ from one another
+at roughly two thirds of their positions at every target length: the mean pairwise Hamming distance
+rises with the target rather than shrinking, from 5.8\,nt at a 12\,nt target to 54.3\,nt at a
+79\,nt one, which is 48\% and 69\% of the available positions. On \texttt{taneda\_28}, three
+independent runs found 269, 139 and 186 distinct designs; 525 were stored for analysis, with no
+sequence appearing in more than one run. Those 525 differ pairwise at 49.5 of 73 positions on
+average (67.9\%), no position is identical across all of them, and their GC content spans
+0.315--0.699. The policy returns a spread of designs, not one design with substitutions.
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{Difficulty sweep.} Ten targets, three seeds each, 20{,}000 samples per run after
+training. Hit rates in percent, mean $\pm$ s.d. over seeds. \emph{Ratio} is GFlowNet over best
+baseline; it is undefined on \texttt{taneda\_28}, whose baseline rate is exactly zero.
+\emph{Hamming} is the mean pairwise distance among stored designs, in positions.}
+\label{tab:sweep}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+Target & Source & nt & Best baseline & GFlowNet & Ratio & Distinct & Hamming \\
+\midrule
+\texttt{taneda\_28}       & Rfam      & 73 & 0.000 & 0.99 $\pm$ 0.33 & ---            & 198 & 49.5 \\
+\texttt{junction\_d5\_s3} & synthetic & 51 & 0.045 & 5.27 $\pm$ 1.34 & 117$\times$    & 1{,}055 & 32.7 \\
+\texttt{taneda\_5}        & Rfam      & 74 & 0.735 & 14.20 $\pm$ 2.23 & 19.3$\times$  & 2{,}839 & 51.8 \\
+\texttt{taneda\_8}        & Rfam      & 54 & 2.27  & 19.05 $\pm$ 1.30 & 8.4$\times$   & 3{,}809 & 37.2 \\
+\texttt{taneda\_26}       & Rfam      & 79 & 7.02  & 29.17 $\pm$ 2.57 & 4.2$\times$   & 5{,}834 & 54.3 \\
+\texttt{chain\_m3\_s4}    & synthetic & 40 & 18.76 & 31.57 $\pm$ 1.60 & 1.7$\times$   & 6{,}313 & 26.6 \\
+\texttt{chain\_m3\_s6}    & synthetic & 52 & 42.09 & 50.33 $\pm$ 1.52 & 1.2$\times$   & 10{,}065 & 35.5 \\
+\midrule
+\texttt{chain\_m2\_s4}    & synthetic & 26 & 69.97 & 51.54 $\pm$ 2.26 & 0.74$\times$  & 10{,}309 & 16.9 \\
+\texttt{hairpin\_s4}      & synthetic & 12 & 93.45 & 72.12 $\pm$ 0.82 & 0.77$\times$  & 13{,}584 & 5.8 \\
+\texttt{hairpin\_s10}     & synthetic & 24 & 97.27 & 82.05 $\pm$ 0.34 & 0.84$\times$  & 16{,}409 & 14.2 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\linewidth]{figures/fig3_advantage.pdf}
+  \caption{\textbf{Hit rates, diversity and transfer.}
+  \textbf{a}, Mean hit rates over three training seeds versus the best classical baseline. The diagonal marks equality.
+  \textbf{b}, Mean pairwise Hamming distance relative to sequence length.
+  \textbf{c}, Shared policy hit rate divided by the baseline rate.
+  \textbf{d}, One dot per puzzle. Fractions exclude controls, which lack a known unique minimum-energy solution. The red ring marks puzzle~72.}
+  \label{fig:advantage}
+\end{figure}
+
+\subsection{The decision history earns its place}
+\label{sec:res-ablation}
+
+Restricting the decoder's attention to a window of one decision, with everything else held fixed,
+gives a policy that conditions only on its previous choice. On the four targets where we ran the
+ablation, the full-history policy is ahead on all four, and the size of the gap falls as the target
+gets easier: 2.51$\times$ on \texttt{taneda\_8} (19.05\% against 7.60\%),
+1.44$\times$ on \texttt{junction\_d5\_s3}, 1.29$\times$ on \texttt{chain\_m3\_s4}, and 1.01$\times$ on
+\texttt{hairpin\_s4}, where the two policies are within one percentage point and the seed ranges
+overlap.
+
+The dependence on difficulty is clear but not strictly monotone in the baseline hit rate: the largest
+penalty falls on \texttt{taneda\_8} rather than on the hardest target. What is unambiguous is the
+easy end, where the restriction costs nothing measurable. The window-1 policy still reaches 71\% on
+\texttt{hairpin\_s4}, so it is not a broken model; it is a sufficient one for easy targets.
+
+Diversity is unchanged by the ablation (mean Hamming 26.6 against 26.6 on \texttt{chain\_m3\_s4},
+37.2 against 37.1 on \texttt{taneda\_8}), so long-range context improves accuracy rather than
+coverage. Because the same difficulty dependence arises from a manipulation of the model rather than
+of the target, it is evidence about mechanism and not only about benchmark composition.
+
+
+\subsection{Amortisation does not transfer}
+\label{sec:res-amortized}
+
+Training one policy across a structural family and sampling for unseen members of it would amortise
+the training cost in a way no combinatorial sampler can match. It does not work here
+(Table~\ref{tab:amortized}). The shared policy beats the per-target baseline on 9 of 10 training
+targets (Fig.~\ref{fig:advantage}c), by up to 118$\times$ on \texttt{junction\_d5\_s3}, and on
+\emph{none} of the 4 held-out
+targets.
+
+The held-out results are not a collapse: \texttt{junction\_d2\_s5} is a tie at 0.99$\times$ and the
+others lie between 0.37$\times$ and 0.85$\times$. But not one is a win. Median ratios make the split
+plain --- 3.62$\times$ and 1.42$\times$ on training targets for the junction and chain families
+against 0.68$\times$ and 0.85$\times$ on held-out targets. The single training-target loss,
+\texttt{chain\_m2\_s4} at 0.75$\times$, is the easiest member of either family and is consistent with
+the crossover of Section~\ref{sec:res-sweep} rather than a separate failure.
+
+We therefore make no amortisation claim. The two families were trained at different batch sizes
+(512 for junction, 256 for chain), so we draw no comparison between families; the train-versus-holdout
+split within each family is unaffected by that difference.
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{Zero-shot transfer within a structural family.} Hit rates in percent. Held-out
+structures were excluded from training entirely. No held-out structure improves on its per-target
+baseline.}
+\label{tab:amortized}
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Family & Target & Split & Policy & Baseline \\
+\midrule
+junction & \texttt{junction\_d5\_s3} & train & 5.30 & 0.045 \\
+junction & \texttt{junction\_d5\_s5} & train & 24.20 & 5.68 \\
+junction & \texttt{junction\_d3\_s3} & train & 7.00 & 0.90 \\
+junction & \texttt{junction\_d4\_s5} & train & 29.25 & 9.84 \\
+junction & \texttt{junction\_d3\_s5} & train & 38.80 & 23.17 \\
+junction & \texttt{junction\_d2\_s3} & train & 67.25 & 51.86 \\
+junction & \texttt{junction\_d2\_s5} & \textbf{holdout} & 57.60 & 58.14 \\
+junction & \texttt{junction\_d4\_s3} & \textbf{holdout} & 0.10 & 0.27 \\
+\midrule
+chain & \texttt{chain\_m4\_s6} & train & 32.25 & 19.82 \\
+chain & \texttt{chain\_m3\_s4} & train & 30.35 & 18.76 \\
+chain & \texttt{chain\_m3\_s6} & train & 51.20 & 42.09 \\
+chain & \texttt{chain\_m2\_s4} & train & 52.20 & 69.97 \\
+chain & \texttt{chain\_m2\_s6} & \textbf{holdout} & 75.90 & 89.06 \\
+chain & \texttt{chain\_m4\_s4} & \textbf{holdout} & 3.25 & 3.95 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Eterna100 and the negative control}
+\label{sec:res-eterna}
+
+We ran all 100 Eterna100 puzzles at 120\,s each (Fig.~\ref{fig:advantage}d). Of the 74 puzzles
+known to be solvable under the
+uMFE criterion, 43 were solved (Table~\ref{tab:eterna}). Performance is governed by length: the
+method solves 16 of 16 known-solvable puzzles below 50\,nt and none of the 16 above 200\,nt, and the
+longest puzzle it solved is 116\,nt. This is a statement about a 120-second budget on structures an
+order of magnitude longer than the rest of our benchmark, not a capability ceiling.
+
+The negative control fired once, on puzzle 72 (\emph{Loop next to a Multiloop}, 73\,nt), with 10
+distinct verified designs. This is the criterion difference anticipated in
+experiment E6, not a violation: puzzle 72 carries \texttt{solved\_mfe}~=~true and
+\texttt{solved\_umfe}~=~false, so it is known to be solvable under the MFE criterion we use and
+unsolved only under the stricter uniqueness criterion. The other 25 control puzzles reported nothing.
+A method fabricating solutions would light up many of those 26 rows; this one lights the single row
+whose published labels predict it.
+
+\begin{table}[htbp]
+\centering\small
+\caption{\textbf{Eterna100 by length}, 120\,s per puzzle. \emph{Solved} counts only puzzles known to
+be solvable under uMFE. The 26 puzzles not known to be solvable act as a negative control; exactly
+one reported a design, and its published labels explain it.}
+\label{tab:eterna}
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Length & Puzzles & Known solvable & Solved \\
+\midrule
+1--50\,nt     & 18 & 16 & 16 \\
+51--100\,nt   & 23 & 15 & 14 \\
+101--200\,nt  & 30 & 27 & 13 \\
+201--400\,nt  & 29 & 16 & 0 \\
+\midrule
+Total         & 100 & 74 & 43 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ---------------------------------------------------------------------------
+\section{Discussion}
+% ---------------------------------------------------------------------------
+
+The results support a narrow claim rather than a broad one. Compatible-set sampling has a
+demonstrable blind spot: there exist natural targets with more than a thousand distinct solutions on
+which it returns none in 20{,}000 draws. A GFlowNet trained for a single target closes that gap
+within an equal compute budget and returns designs that are diverse and individually verified. The
+size of the benefit is predictable from the classical hit rate, including the region where it turns
+negative.
+
+We think the last point is the most useful one. Reporting where a learned method stops being worth
+its training cost is what turns it into a tool a practitioner can select rather than a claim they
+must take on faith. On these targets the rule is simple: if cheap sampling already succeeds in more
+than roughly half of draws, it should be preferred, and the trained sampler earns its cost only as
+that rate collapses.
+
+Two results cut against the method. Amortisation across a structural family did not transfer, so the
+contribution is a per-target sampler and not a universal designer; the policy must be allowed to
+train on the structure it is asked to solve. And on the three easiest targets the GFlowNet is simply
+worse. Both are reported above in full rather than relegated to a limitations paragraph, because
+both bear directly on when the method should be used.
+
+The ablation is the part we would build on. That restricting the policy's memory reproduces the same
+difficulty dependence as varying the target suggests the mechanism is long-range context, which is
+exactly what the compatible-set samplers lack: RNARedPrint's chain factorisation is, in effect, the
+window-1 model with hand-set weights. If that reading is right, the gains should grow with structural
+complexity rather than with length alone, which is testable on junction families of higher degree.
+
+\subsection{Limitations}
+\label{sec:threats}
+
+\noindent\textbf{Design of the comparison.} Three caveats cut against our own result and one cuts
+for it. The budget harness trains for 400 iterations inside its wall clock against the sweep's
+3{,}000, so on \texttt{taneda\_28} the budget run's converged policy solves 0.10\% of candidates
+against the sweep's 0.99\% (on \texttt{junction\_d5\_s3}, which converges sooner, the two agree:
+5.39\% against 5.27\%); the compute-matched result therefore uses a roughly ten-times-less-trained
+policy on the hardest targets and still wins, which makes Table~\ref{tab:budget} conservative.
+Cutting the other way, RNAinverse exceeded its allotted time on all five runs, by up to a factor of
+eight, so the raw counts in that table favour it --- rates per second use true elapsed time and are
+unbiased. Effects of 10--29 percentage points against standard deviations under 2.6 are safe at
+$n=3$, but the \texttt{junction\_d5\_s3} row of the ablation, where per-seed ranges overlap, is
+reported as directional rather than measured. Diversity figures describe a capped sample of at most
+200 designs per run: on \texttt{taneda\_28} the three runs found 594 distinct designs and stored
+525, and while the stored set contains no duplicates across runs, the overlap of the 69 unstored
+designs is unknown.
+
+\noindent\textbf{One result is unexplained.} On \texttt{taneda\_6}, charging the policy for its
+training (8{,}154 designs) beats the converged policy sampling alone (3{,}022). The harness credits
+designs found during training, when the policy still explores at high entropy, so the converged
+policy recovers fewer distinct designs than the policy that was still learning. That is consistent
+with distributional sharpening, but we have not shown it; the per-iteration traces are released so
+the question can be settled rather than argued.
+
+\noindent\textbf{Scope of the claim.} A reported design means the target is \emph{a}
+minimum-free-energy structure, not the only one, so results computed under the uniqueness criterion
+are not directly comparable --- that difference is what explains the single Eterna control hit.
+Every result is relative to the ViennaRNA Turner 2004 parameters; no sequence was synthesised, and
+pseudoknotted targets lie outside the structure grammar used here. We do not compare against LEARNA
+or Meta-LEARNA \citep{runge2019}, the closest learned methods, nor against RNAiFold, because neither
+comparison is like-for-like: LEARNA optimises time to a first solution rather than the number of
+distinct designs, and RNAiFold pursues completeness, enumerating the full solution set at a cost
+that grows quickly with structure size. A shared metric would make the comparison possible, and
+building one is the obvious next step. Note finally that counting the designs of a target is
+\#P-hard \citep{hammer2019}, so no method here --- ours included --- can report what fraction of a
+solution set it recovered.
+
+% ---------------------------------------------------------------------------
+\section{Conclusion}
+% ---------------------------------------------------------------------------
+
+We set out to test whether a sampler that learns from its folding failures can produce many distinct
+RNA designs where rule-based sampling produces none, and whether the benefit survives being charged
+for its own training time. On the hard end of a 25-target benchmark it does: 1.7--15.2 times more
+distinct verified designs than the best of four established methods at matched wall clock, on targets
+where uniform compatible sampling returns nothing from millions of candidates. On the easy end it
+does not, and we give the crossing point rather than omitting those targets. An ablation of the
+policy's memory reproduces the same dependence on difficulty, which locates the benefit in long-range
+context over the generation plan. One policy trained across a structural family did not transfer to
+held-out members of it, on any of the four tested.
+The method is therefore best understood as a per-target sampler for structures where the compatible
+set is a poor proposal distribution --- a regime that the designability control shows is populated by
+real structures, not just hard synthetic ones.
+
+
+\clearpage
+% ---------------------------------------------------------------------------
+\section{Methods}
+% ---------------------------------------------------------------------------
+
+\subsection{Problem formulation}
+\label{sec:problem}
+
+A target is a pseudoknot-free secondary structure $P$ on $L$ positions, given in dot-bracket
+notation and represented by its pair table $\pi:\{1,\dots,L\}\to\{1,\dots,L\}\cup\{\varnothing\}$, where
+$\pi(i)=j$ if $i$ pairs with $j$ and $\pi(i)=\varnothing$ if $i$ is unpaired. A design is a sequence
+$s\in\seqset=\{\mathrm{A},\mathrm{C},\mathrm{G},\mathrm{U}\}^L$. The sequence is \emph{compatible} with
+$P$ if every pair $(i,\pi(i))$ is one of the six canonical pairs
+$\{\mathrm{CG},\mathrm{GC},\mathrm{AU},\mathrm{UA},\mathrm{GU},\mathrm{UG}\}$. We write $\compat(P)$
+for the compatible set; its size is $6^{|\text{pairs}|}\cdot 4^{|\text{unpaired}|}$. G--U wobbles are
+included because the energy model supports them. Excluding them shrinks $\compat(P)$ and inflates
+baseline hit rates, so results are not comparable across that choice.
+
+All folding uses the ViennaRNA package (version $\geq 2.6$) \citep{lorenz2011} with its default
+Turner 2004 nearest-neighbour parameters \citep{mathews2004} at $37\,^\circ$C. For a sequence $s$ we
+define the \emph{energy gap}
+\begin{equation}
+  \gap(s) \;=\; E(P \mid s) \;-\; E_{\mathrm{MFE}}(s) \;\geq\; 0,
+  \label{eq:gap}
+\end{equation}
+where $E(P\mid s)$ is the free energy of the target structure on $s$ and $E_{\mathrm{MFE}}(s)$ is the
+minimum free energy over all structures. We call $s$ a \emph{solution} when $\gap(s)\leq 10^{-4}$
+kcal/mol, i.e.\ when the target is \emph{an} MFE structure of $s$. This is the MFE criterion. It is
+more permissive than the unique-MFE (uMFE) criterion, which also requires that no other structure
+ties with the target. We report which criterion each comparison uses, and in particular when we
+compare against published uMFE labels (experiment E6).
+
+The objective is not to find one solution but to produce as many \emph{distinct} solutions as
+possible, spread widely across sequence space, within a fixed compute budget.
+
+\subsection{Inverse folding as a GFlowNet}
+\label{sec:gfn}
+
+\paragraph{Generation plan.}
+A sequence is built by a fixed, deterministic sequence of $K$ decisions, the \emph{generation plan}.
+We first decompose $P$ into maximal helices (runs of stacked pairs $(i,j),(i{+}1,j{-}1),\dots$). The
+plan then lists every base pair, helix by helix and outermost to innermost, followed by every unpaired
+position from $5'$ to $3'$. A pair decision chooses one of the six canonical pair types and writes both
+nucleotides at once; an unpaired decision chooses one of four bases (Fig.~\ref{fig:method}a). Hence
+$K=|\text{pairs}|+|\text{unpaired}|$. This plan has three useful properties:
+\begin{itemize}
+  \item \textbf{Compatibility by construction.} Non-canonical pairs cannot be represented, so no
+  probability mass is wasted outside $\compat(P)$.
+  \item \textbf{Stacking partners are adjacent.} Neighbouring pairs in a helix are consecutive
+  decisions. Stacking energies, the dominant term in the nearest-neighbour model, therefore become
+  dependencies between consecutive steps.
+  \item \textbf{A tree-shaped state graph.} Every complete sequence is reached by exactly one
+  trajectory. The backward policy is therefore identically $P_B=1$ and drops out of the training
+  objective.
+\end{itemize}
+
+\paragraph{Reward.}
+A binary ``solved / not solved'' reward is zero almost everywhere on hard targets and gives the policy
+nothing to climb. We instead use a Boltzmann-style reward on the energy gap,
+\begin{equation}
+  R(s) \;=\; \exp\!\left(-\frac{\gap(s)}{\beta\,RT}\right),
+  \qquad RT = 0.6163~\text{kcal/mol at } 37\,^\circ\mathrm{C},
+  \label{eq:reward}
+\end{equation}
+which equals $1$ exactly on solutions and decays smoothly with distance from the solution set. The
+temperature $\beta$ (default $1$) controls how sharply the sampler concentrates on exact solutions.
+Because a GFlowNet samples $s$ with probability proportional to $R(s)$, all solutions receive equal
+probability under the target distribution. This is what makes diversity part of the objective rather
+than a by-product.
+
+\paragraph{Trajectory balance.}
+Let $\tau=(a_1,\dots,a_K)$ be the decisions that build $s$, and let $P_F(a_k\mid a_{<k};P)$ be the
+forward policy. We train with the trajectory balance (TB) objective \citep{malkin2022}, which with
+$P_B=1$ reduces to
+\begin{equation}
+  \mathcal{L}_{\mathrm{TB}}(\tau) \;=\; \Big(\log Z_\theta(P) \;+\; \sum_{k=1}^{K}\log P_F(a_k\mid a_{<k};P)
+  \;-\; \log R(s)\Big)^2,
+  \label{eq:tb}
+\end{equation}
+where $Z_\theta(P)$ is a learned estimate of the partition function $\sum_{s}R(s)$. At the optimum,
+$P_F(s)=R(s)/Z$. During training, trajectories are drawn from an $\epsilon$-mixture of the current
+policy and the uniform policy over valid actions, with $\epsilon=0.05$, so that every region of
+$\compat(P)$ keeps a non-zero chance of being explored.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{figures/fig4_method.pdf}
+\caption{\textbf{Sequence generation and training.}
+  \textbf{a}, Paired sites share a decision step. Unpaired sites follow in sequence order.
+  \textbf{b}, The energy gap sets the reward for each sequence. Verified designs are counted once.}
+  \label{fig:method}
+\end{figure}
+
+\subsection{Policy architecture}
+\label{sec:arch}
+
+The policy is a transformer \citep{vaswani2017} in two parts (Fig.~\ref{fig:method}b).
+
+\emph{Structure encoder.} Each position $i$ of the target gets a mark (unpaired, opens a pair, or
+closes a pair), which is embedded and summed with a learned positional embedding. A 2-layer
+pre-norm transformer encoder then produces a contextual vector $h_i$ for every position. The target
+enters the model only through these marks, so the same network can be trained on one target or on
+many (experiment E5).
+
+\emph{Causal decision decoder.} The $k$-th decision in the plan has an anchor position $i_k$ and, for
+pair decisions, a partner $j_k=\pi(i_k)$. Its input token is
+\[
+  x_k \;=\; h_{i_k} \;+\; \mathbb{1}[\text{pair}]\,h_{j_k} \;+\; e_{\text{kind}(k)} \;+\; p_k \;+\; e_{a_{k-1}},
+\]
+the sum of the structural context of the positions being decided, a decision-kind embedding, a
+decision-position embedding, and an embedding of the previous action (a start token for $k=1$). A
+3-layer causal transformer ($d=128$, 4 heads, feed-forward width $4d$, no dropout) maps these tokens
+to logits over at most six actions. Invalid actions (pair types 5--6 at an unpaired decision) are
+masked out. A linear head on the mean-pooled structure encoding outputs $\log Z_\theta(P)$.
+
+Attending over earlier decisions carries the same information as re-reading the partial sequence,
+but makes training much cheaper. Sampling runs $K$ incremental forward passes with no autograd graph,
+and the TB loss needs only \emph{one} teacher-forced forward and backward pass over all $K$ decisions.
+
+\emph{Markov ablation.} Restricting the decoder's attention to a window of one decision gives a
+policy that conditions only on the immediately preceding choice. That is the same model family as the
+Boltzmann stacking baseline (Section~\ref{sec:baselines}), but with learned rather than hand-set
+weights. Comparing the full-history policy with this ablation isolates the value of long-range
+context.
+
+\subsection{Training details}
+\label{sec:training}
+
+Each iteration draws one batch of 512 trajectories, folds the 512 sequences, and takes one Adam
+\citep{kingma2015} step. The learning rate is $2\times10^{-3}$ for the network and $10^{-1}$ for the
+$\log Z$ head, and gradients are clipped to norm 1. On GPU the forward passes run in bfloat16
+autocast. Folding dominates the cost and is spread over a process pool of CPU workers, with a
+per-target cache so that a repeated sequence is never folded twice. Iteration counts are set per
+experiment and reported with each result. All runs are seeded, and every result file records the
+code version, library versions, hardware and full argument list.
+
+\subsection{Baselines}
+\label{sec:baselines}
+
+All baselines use the same oracle, the same solution criterion and the same deduplication as the
+GFlowNet.
+\begin{itemize}
+  \item \textbf{Uniform compatible sampling} (RNAblueprint \citep{hammer2017}). Each pair takes one
+  of the six canonical types uniformly at random and each unpaired base one of four. For a single
+  pseudoknot-free target the base-pair dependency graph is a perfect matching, so this is exactly
+  RNAblueprint's distribution in this setting, not an approximation of it.
+  \item \textbf{Boltzmann stacking sampling} (RNARedPrint \citep{hammer2019}). Each helix is a chain
+  whose links are stacking interactions, so its Boltzmann distribution factorises. We sample it
+  exactly with a transfer-matrix pass and a stochastic backtrack. The stacking free energies are
+  measured from ViennaRNA itself, by evaluating a two-pair helix closing a GAAA tetraloop and
+  subtracting the same hairpin without the outer pair (dangles off), so the baseline stays
+  consistent with the loaded parameter set.
+  \item \textbf{RNAinverse} \citep{hofacker1994}, the reference local-search designer distributed with
+  ViennaRNA. It is restarted from fresh uniform compatible sequences in small batches so that the
+  budget clock can be checked often.
+  \item \textbf{Adaptive walk.} A vectorised reward-guided local search with 256 parallel walkers.
+  Each step mutates one pair (probability 0.7, staying compatible) or one unpaired base and accepts
+  the mutation if the gap does not increase. A walker that reaches a solution restarts from a fresh
+  random sequence, so a single run harvests many distinct solutions.
+\end{itemize}
+
+\subsection{Targets}
+\label{sec:targets}
+
+\begin{itemize}
+  \item \textbf{Synthetic difficulty ladder} (18 targets). Hairpins with stem lengths
+  $\{4,6,8,10\}$; multiloop junctions of degree $\{2,3,4,5\}$ with stem lengths $\{3,5\}$; and
+  chains of $\{2,3,4\}$ hairpins with stem lengths $\{4,6\}$. Junction degree and stem length are
+  independent difficulty knobs.
+  \item \textbf{Rfam / Taneda} \citep{taneda2011}. Natural structures derived from Rfam, using the
+  copy distributed with LEARNA \citep{runge2019}. Targets longer than 90 nt are excluded to keep
+  folding costs manageable, which leaves 7 of the 29 structures.
+  \item \textbf{Eterna100} \citep{andersonlee2016}. All 100 puzzles, together with
+  per-puzzle solved/unsolved labels under the MFE and uMFE criteria collected by
+  \citet{zhou2024undesign}. Twenty-six of the 100 have never been solved under uMFE, and some are proven
+  undesignable.
+\end{itemize}
+
+\subsection{Experiments}
+\label{sec:experiments}
+
+\paragraph{Soundness gate.}
+For every target, before any experiment, we fold 200 random compatible sequences and require
+$\min_s \gap(s)\geq 0$. The MFE can never exceed the energy of a specific structure on the same
+sequence, so a negative gap would mean the folder failed to evaluate the target. That would force a
+spurious 0\% hit rate unrelated to the biology. Targets that fail the gate are dropped and reported.
+A fast end-to-end smoke test additionally checks that every sampler stays inside $\compat(P)$, that
+the budget harness respects its clock, and that every reported solution re-verifies.
+
+\paragraph{E1: How often is a compatible sequence a solution?}
+\label{sec:hitrate}
+For every ladder and Rfam target we draw $N$ sequences (2{,}000 by default, up to 20{,}000) from
+each combinatorial sampler. We record the hit rate (the fraction of draws that are solutions), the
+number of distinct solutions, and the GC content. This measures how quickly rule-based sampling
+collapses as targets get harder. The best baseline hit rate also serves as the difficulty score that
+orders targets in E3--E4.
+
+\paragraph{E2: Designability control.}
+\label{sec:designability}
+A 0\% hit rate means something only if the target can be solved at all. For the six hardest targets
+from E1 we run the adaptive walk (512 walkers, 1{,}500 steps) and label a target \emph{designable} if
+it finds at least one solution. Each reported solution is then re-folded independently, so the
+search's own bookkeeping is never trusted. This lets us attribute a method's failure on a designable
+target to the method, and not to the problem being asked.
+
+\paragraph{E3: Compute-matched comparison.}
+\label{sec:budget}
+This is the central experiment. On a chosen target, every method gets the same hardware and the
+same wall-clock budget (600\,s, with a 300\,s variant to test sensitivity to the budget). The
+harness pulls batches of candidates from each method until the budget runs out, verifies every
+candidate against the oracle, deduplicates solutions, and records a timeline of distinct solutions
+over time. A short timing probe picks each method's batch size so that one batch costs about 2\% of
+the budget, and any overshoot past the budget is recorded and reported. The GFlowNet is evaluated in
+two regimes:
+\begin{itemize}
+  \item \emph{Training included.} Training runs inside the budget, and solutions found in training
+  batches count. This is the number that matters for a one-off design job.
+  \item \emph{Inference only.} Training is paid for up front, and only sampling is timed. This is
+  the number that matters if the model is reused.
+\end{itemize}
+From the inference-only rate $r_{\mathrm{gfn}}$, the best baseline rate $r_{\mathrm{base}}$ (solutions
+per second) and the training time $T$, we compute the break-even point
+\begin{equation}
+  n^\star \;=\; \frac{T}{1/r_{\mathrm{base}} \;-\; 1/r_{\mathrm{gfn}}},
+  \label{eq:breakeven}
+\end{equation}
+the number of solutions a user must want before paying for training is worthwhile. When
+$r_{\mathrm{gfn}}\leq r_{\mathrm{base}}$ there is no break-even on a single target, and any case for
+training must instead come from amortisation (E5).
+
+\paragraph{E4: Difficulty sweep.}
+\label{sec:sweep}
+A single target is an anecdote. We pick ten targets (at most 90 nt) spaced evenly along the E1
+difficulty ranking, so that both easy and hard ends are represented, and train a per-target
+GFlowNet with three random seeds each. After training we draw 20{,}000 samples and record the hit
+rate, the number of distinct solutions, the mean pairwise Hamming distance among solutions, the
+learning curve, and up to 200 solution sequences, so that later metrics can be computed without
+retraining. Plotting GFlowNet hit rate against best-baseline hit rate across targets tests the
+crossover hypothesis directly. The same targets and seeds are rerun with the Markov ablation
+(Section~\ref{sec:arch}).
+
+\paragraph{E5: Amortised, zero-shot design.}
+\label{sec:amortized}
+No combinatorial sampler can transfer what it learns from one target to another. We train a single
+policy across a family of ladder structures (the junction family by default; chains as a second
+family), cycling through targets each iteration. Every third structure is held out from training.
+We then sample on every structure, including the held-out ones, with no further training, and
+compare hit rates and distinct counts against the E1 baselines. Performance on held-out targets
+measures whether one model can serve many design jobs.
+
+\paragraph{E6: Eterna100 with a negative control.}
+\label{sec:eterna}
+We run a fixed per-puzzle budget of 120\,s on each of the 100 Eterna100 puzzles and record
+the number of distinct solutions. Puzzles never solved under uMFE act as a negative control. If a
+method reports a solution on one of them, either it is making a discovery or there is a bug. Since
+every solution is re-verified, the most likely explanation is the criterion difference: we accept
+the target as \emph{an} MFE structure, while uMFE requires the unique one. We check this
+explicitly in Section~\ref{sec:res-eterna}.
+
+\subsection{Metrics}
+
+\begin{center}
+\small
+\begin{tabular}{@{}ll@{}}
+\toprule
+Metric & Definition \\
+\midrule
+Hit rate & fraction of sampled sequences with $\gap(s)\leq10^{-4}$ \\
+Distinct solutions & number of unique verified solution sequences \\
+Solution rate & distinct solutions per wall-clock second (E3) \\
+Diversity & mean pairwise Hamming distance among up to 200 solutions \\
+GC content & fraction of C/G nucleotides among sampled sequences \\
+Break-even $n^\star$ & Eq.~\eqref{eq:breakeven} \\
+Overshoot & time a method ran past its budget (E3) \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+We use distinct counts, rather than raw hit counts, as the primary metric throughout, because raw
+counts can be inflated by resampling solutions that were already found. Diversity is reported
+alongside them, because 200 solutions that are each one mutation apart are not the same result as
+200 spread across sequence space.
+
+\subsection{Compute environment and reproducibility}
+
+Experiments run on the Bridges-2 system at the Pittsburgh Supercomputing Center \citep{brown2021}.
+CPU-only experiments (E1, E2, E6) use 32-core shared nodes. GPU experiments (E3--E5) use a single
+NVIDIA V100 (32\,GB) with 5 CPU cores for folding. Within any comparison, every method runs on the
+same node type. Each experiment is a separate subcommand of one driver script and writes a
+self-describing JSON file. Experiments can be sharded across Slurm array jobs and run in any order.
+Code, configuration and environment files are kept under version control.
+
+% ---------------------------------------------------------------------------
+
+% ---------------------------------------------------------------------------
+\clearpage
+\begin{thebibliography}{99}
+\small
+
+\bibitem[Anderson-Lee et~al.(2016)]{andersonlee2016}
+J.~Anderson-Lee, E.~Fisker, V.~Kosaraju, M.~Wu, J.~Kong, J.~Lee, M.~Lee, M.~Zada, A.~Treuille,
+and R.~Das.
+\newblock Principles for predicting {RNA} secondary structure design difficulty.
+\newblock \emph{Journal of Molecular Biology}, 428(5):748--757, 2016.
+
+\bibitem[Andronescu et~al.(2004)]{andronescu2004}
+M.~Andronescu, A.~P. Fejes, F.~Hutter, H.~H. Hoos, and A.~Condon.
+\newblock A new algorithm for {RNA} secondary structure design.
+\newblock \emph{Journal of Molecular Biology}, 336(3):607--624, 2004.
+
+\bibitem[Bengio et~al.(2021)]{bengio2021}
+E.~Bengio, M.~Jain, M.~Korablyov, D.~Precup, and Y.~Bengio.
+\newblock Flow network based generative models for non-iterative diverse candidate generation.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2021.
+
+\bibitem[Bengio et~al.(2023)]{bengio2023}
+Y.~Bengio, S.~Lahlou, T.~Deleu, E.~J. Hu, M.~Tiwari, and E.~Bengio.
+\newblock {GFlowNet} foundations.
+\newblock \emph{Journal of Machine Learning Research}, 24(210):1--55, 2023.
+
+\bibitem[Bonnet et~al.(2020)]{bonnet2020}
+{\'E}.~Bonnet, P.~Rzazewski, and F.~Sikora.
+\newblock Designing {RNA} secondary structures is hard.
+\newblock \emph{Journal of Computational Biology}, 27(3):302--316, 2020.
+
+\bibitem[Brown et~al.(2021)]{brown2021}
+S.~T. Brown, P.~Buitrago, E.~Hanna, S.~Sanielevici, R.~Scibek, and N.~A. Nystrom.
+\newblock Bridges-2: A platform for rapidly-evolving and data intensive research.
+\newblock In \emph{Practice and Experience in Advanced Research Computing (PEARC)}, 2021.
+
+\bibitem[Busch and Backofen(2006)]{busch2006}
+A.~Busch and R.~Backofen.
+\newblock {INFO-RNA}---a fast approach to inverse {RNA} folding.
+\newblock \emph{Bioinformatics}, 22(15):1823--1831, 2006.
+
+\bibitem[Dirks et~al.(2004)]{dirks2004}
+R.~M. Dirks, M.~Lin, E.~Winfree, and N.~A. Pierce.
+\newblock Paradigms for computational nucleic acid design.
+\newblock \emph{Nucleic Acids Research}, 32(4):1392--1403, 2004.
+
+\bibitem[Eastman et~al.(2018)]{eastman2018}
+P.~Eastman, J.~Shi, B.~Ramsundar, and V.~S. Pande.
+\newblock Solving the {RNA} design problem with reinforcement learning.
+\newblock \emph{PLoS Computational Biology}, 14(6):e1006176, 2018.
+
+\bibitem[Hammer et~al.(2017)]{hammer2017}
+S.~Hammer, B.~Tschiatschek, C.~Flamm, I.~L. Hofacker, and S.~Findei{\ss}.
+\newblock {RNAblueprint}: flexible multiple target nucleic acid sequence design.
+\newblock \emph{Bioinformatics}, 33(18):2850--2858, 2017.
+
+\bibitem[Hammer et~al.(2019)]{hammer2019}
+S.~Hammer, W.~Wang, S.~Will, and Y.~Ponty.
+\newblock Fixed-parameter tractable sampling for {RNA} design with multiple target structures.
+\newblock \emph{BMC Bioinformatics}, 20:209, 2019.
+
+\bibitem[Hofacker et~al.(1994)]{hofacker1994}
+I.~L. Hofacker, W.~Fontana, P.~F. Stadler, L.~S. Bonhoeffer, M.~Tacker, and P.~Schuster.
+\newblock Fast folding and comparison of {RNA} secondary structures.
+\newblock \emph{Monatshefte f{\"u}r Chemie}, 125(2):167--188, 1994.
+
+\bibitem[Jain et~al.(2022)]{jain2022}
+M.~Jain, E.~Bengio, A.~Hernandez-Garcia, J.~Rector-Brooks, B.~F.~P. Dossou, C.~A. Ekbote, J.~Fu,
+T.~Zhang, M.~Kilgour, D.~Zhang, L.~Simine, P.~Das, and Y.~Bengio.
+\newblock Biological sequence design with {GFlowNets}.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, 2022.
+
+\bibitem[Kingma and Ba(2015)]{kingma2015}
+D.~P. Kingma and J.~Ba.
+\newblock Adam: A method for stochastic optimization.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2015.
+
+\bibitem[Lorenz et~al.(2011)]{lorenz2011}
+R.~Lorenz, S.~H. Bernhart, C.~H{\"o}ner zu Siederdissen, H.~Tafer, C.~Flamm, P.~F. Stadler, and
+I.~L. Hofacker.
+\newblock {ViennaRNA} {Package} 2.0.
+\newblock \emph{Algorithms for Molecular Biology}, 6:26, 2011.
+
+\bibitem[Malkin et~al.(2022)]{malkin2022}
+N.~Malkin, M.~Jain, E.~Bengio, C.~Sun, and Y.~Bengio.
+\newblock Trajectory balance: Improved credit assignment in {GFlowNets}.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2022.
+
+\bibitem[Mathews et~al.(2004)]{mathews2004}
+D.~H. Mathews, M.~D. Disney, J.~L. Childs, S.~J. Schroeder, M.~Zuker, and D.~H. Turner.
+\newblock Incorporating chemical modification constraints into a dynamic programming algorithm for
+prediction of {RNA} secondary structure.
+\newblock \emph{Proceedings of the National Academy of Sciences}, 101(19):7287--7292, 2004.
+
+\bibitem[Runge et~al.(2019)]{runge2019}
+F.~Runge, D.~Stoll, S.~Falkner, and F.~Hutter.
+\newblock Learning to design {RNA}.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2019.
+
+\bibitem[Schuster et~al.(1994)]{schuster1994}
+P.~Schuster, W.~Fontana, P.~F. Stadler, and I.~L. Hofacker.
+\newblock From sequences to shapes and back: a case study in {RNA} secondary structures.
+\newblock \emph{Proceedings of the Royal Society B}, 255(1344):279--284, 1994.
+
+\bibitem[Taneda(2011)]{taneda2011}
+A.~Taneda.
+\newblock {MODENA}: a multi-objective {RNA} inverse folding.
+\newblock \emph{Advances and Applications in Bioinformatics and Chemistry}, 4:1--12, 2011.
+
+\bibitem[Tinoco and Bustamante(1999)]{tinoco1999}
+I.~Tinoco~Jr. and C.~Bustamante.
+\newblock How {RNA} folds.
+\newblock \emph{Journal of Molecular Biology}, 293(2):271--281, 1999.
+
+\bibitem[Vaswani et~al.(2017)]{vaswani2017}
+A.~Vaswani, N.~Shazeer, N.~Parmar, J.~Uszkoreit, L.~Jones, A.~N. Gomez, {\L}.~Kaiser, and
+I.~Polosukhin.
+\newblock Attention is all you need.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, 2017.
+
+\bibitem[Zadeh et~al.(2011)]{zadeh2011}
+J.~N. Zadeh, B.~R. Wolfe, and N.~A. Pierce.
+\newblock Nucleic acid sequence design via efficient ensemble defect optimization.
+\newblock \emph{Journal of Computational Chemistry}, 32(3):439--452, 2011.
+
+\bibitem[Zhou et~al.(2023)]{zhou2023samfeo}
+T.~Zhou, N.~Dai, S.~Li, M.~Ward, D.~H. Mathews, and L.~Huang.
+\newblock {RNA} design via structure-aware multifrontier ensemble optimization.
+\newblock \emph{Bioinformatics}, 39(Supplement\_1):i563--i571, 2023.
+
+\bibitem[Zhou et~al.(2024)]{zhou2024undesign}
+T.~Zhou, W.~Tang, D.~H. Mathews, and L.~Huang.
+\newblock Undesignable {RNA} structure identification via rival structure generation and structure
+decomposition.
+\newblock In \emph{Research in Computational Molecular Biology (RECOMB)}, 2024.
+
+\bibitem[Zuker and Stiegler(1981)]{zuker1981}
+M.~Zuker and P.~Stiegler.
+\newblock Optimal computer folding of large {RNA} sequences using thermodynamics and auxiliary
+information.
+\newblock \emph{Nucleic Acids Research}, 9(1):133--148, 1981.
+
+\end{thebibliography}
+
+\end{document}

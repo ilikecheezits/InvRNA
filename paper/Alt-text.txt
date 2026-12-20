@@ -1,0 +1,13 @@
+Alternative text for the revised figures
+
+Figure 2
+Across 25 targets, grey circles and green diamonds show uniform and Boltzmann hit rates. Open markers indicate zero observed hits. Both samplers missed Taneda 6 and Taneda 28 in 20,000 draws each. The red dashed boundary marks one hit per hundred draws. Below, overlaid grey and green bars compare the number of compatible sequences with the number of distinct, verified solutions found in a separate adaptive walk. That walk found 818 to 2,958 designs on each of the six hardest targets.
+
+Figure 3
+By 600 seconds on Taneda 28, the trained model had recorded 649 designs in inference alone. The run including training recorded 475, the adaptive walk 378, Boltzmann sampling 15 and uniform sampling zero. RNAinverse first returned results after the time limit. Across the five timed comparisons, the ratios of final inference-only counts to the best classical counts range from 1.7 to 15.2. Estimated break-even counts range from 29 to 827 designs.
+
+Figure 4
+The model has a higher mean hit rate than the best baseline for seven of ten structures. Taneda 28 has zero baseline hits and a model hit rate of 0.99%. Pairs of stored designs differ at 48% to 70% of sites on average, depending on the target. The shared policies exceed baseline on nine of ten training targets and none of four held-out targets. In order of increasing length, the walk solved 16 of 16, 14 of 15, 13 of 27 and 0 of 16 Eterna100 puzzles with known unique minimum-energy solutions. The one solved control was puzzle 72.
+
+Figure 5
+Six arcs link the sites assigned together in the first six decisions. Six unpaired sites are assigned individually in the remaining steps. In the training loop, the policy samples sequences for the target fold and ViennaRNA evaluates their energy gaps. Rewards feed back into the policy update. A separate branch collects distinct verified designs.

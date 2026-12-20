@@ -1,0 +1,43 @@
+% Run pdfLaTeX from the project root. The panel and equations are vector type.
+\documentclass[tikz,border=0bp]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,amsmath,amssymb,graphicx}
+\usetikzlibrary{arrows.meta}
+\definecolor{ink}{HTML}{192D49}
+\definecolor{navy}{HTML}{27406E}
+\definecolor{slate}{HTML}{647993}
+\definecolor{bluewash}{HTML}{EFF3F8}
+\definecolor{green}{HTML}{0F6054}
+\definecolor{greenwash}{HTML}{E8F3F2}
+\newcommand{\detail}[1]{{\fontsize{8.2}{9.8}\selectfont #1}}
+\begin{document}
+\begin{tikzpicture}[x=1bp,y=-1bp,
+  box/.style={draw=slate,fill=white,line width=.72bp,align=center,inner sep=0bp,
+    outer sep=0bp,minimum height=36bp,minimum width=#1,text=ink,
+    font=\fontsize{9.6}{11.5}\selectfont},
+  flow/.style={-{Stealth[length=4.5bp,width=4bp]},line width=.77bp,draw=ink},
+  tag/.style={inner sep=0pt,outer sep=0pt,font=\fontsize{8.15}{9.4}\selectfont,text=ink}]
+\path[use as bounding box] (0,0) rectangle (468,290);
+\node[anchor=north west,inner sep=0,outer sep=0] at (0,0)
+  {\includegraphics[width=468bp]{source/decision-order.pdf}};
+\node[box=74bp] (target) at (43,204)
+  {Target $P$\\[-.35bp]\detail{dot-bracket marks}};
+\node[box=141bp,fill=navy,draw=navy,text=white] (policy) at (168.5,204)
+  {Policy $P_F(a_k\mid a_{<k};P)$\\[-.35bp]\detail{structure encoder + causal decoder}};
+\node[box=75bp] (batch) at (313.5,204)
+  {512 sequences\\[-.35bp]\detail{$s\in\mathcal{C}(P)$}};
+\node[box=86bp,draw=navy,fill=bluewash] (oracle) at (418,204)
+  {ViennaRNA oracle\\[-.35bp]\detail{$\Delta(s)$, Eq.~(1)}};
+\node[box=99bp,draw=green,fill=greenwash,text=green,minimum height=33bp] (hits) at (411.5,143)
+  {Verified distinct\\[-.35bp]solutions $(\Delta\leq 10^{-4})$};
+\node[box=141bp,draw=navy,fill=bluewash] (loss) at (168.5,264)
+  {Trajectory balance\\[.4bp]\detail{$(\log Z+\sum \log P_F-\log R)^2$}};
+\draw[flow] (target.east) -- (policy.west);
+\draw[flow] (policy.east) -- node[tag,below=4bp] {sample} (batch.west);
+\draw[flow] (batch.east) -- node[tag,below=4bp] {fold} (oracle.west);
+\draw[flow,draw=green,dash pattern=on 3bp off 2bp] (oracle.north) -- node[tag,right=5bp,text=green] {$\Delta=0$} (418,159.5);
+\draw[flow,draw=navy] (loss.north) -- node[tag,right=5bp,text=navy] {Adam step} (policy.south);
+\draw[flow] (oracle.south) |- (loss.east);
+\node[tag,font=\fontsize{8.8}{10.2}\selectfont] at (328.5,275) {reward $R=e^{-\Delta/(\beta RT)}$};
+\end{tikzpicture}
+\end{document}
