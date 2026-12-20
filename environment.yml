@@ -3,6 +3,9 @@
 # On Bridges-2, install the CUDA build of torch afterwards so it matches the
 # node driver (the conda-forge build is CPU-only):
 #   pip install torch --index-url https://download.pytorch.org/whl/cu121
+# The SAMFEO comparator is NOT a package: fetch it with tools/fetch_samfeo.sh,
+# which clones upstream into $RNAGFN_DATA/SAMFEO. Its dependencies (numpy,
+# pandas, ViennaRNA) are already listed below and it needs no GPU.
 name: rnagfn
 channels: [conda-forge, bioconda]
 dependencies:
@@ -10,6 +13,7 @@ dependencies:
   - viennarna>=2.6
   - numpy>=1.24
   - pandas>=2.0
+  - scipy>=1.10
   - matplotlib>=3.7
   - seaborn>=0.13
   - tqdm>=4.66

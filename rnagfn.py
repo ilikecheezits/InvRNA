@@ -283,6 +283,28 @@ def _fold_chunk(sequences: list[str]) -> list[float]:
     return out
 
 
+def _is_unique_mfe(seq: str, target: str) -> bool:
+    """Is `target` the one and only MFE structure of `seq`?
+
+    `subopt(0)` enumerates every structure at the minimum free energy, so the
+    target is the unique MFE exactly when that enumeration returns it alone.
+    `uniq_ML` is required: without it ViennaRNA's suboptimal traceback can
+    return the same structure by several multiloop decompositions.
+    """
+    import RNA
+
+    md = RNA.md()
+    md.uniq_ML = 1
+    fold = RNA.fold_compound(seq, md)
+    _, mfe = fold.mfe()
+
+    if fold.eval_structure(target) - mfe > HIT_TOLERANCE:
+        return False
+
+    optima = {entry.structure for entry in fold.subopt(0)}
+    return optima == {target}
+
+
 class FoldingOracle:
     """Scores sequences against one fixed target structure.
 
@@ -291,6 +313,15 @@ class FoldingOracle:
         gap(s) = E(target | s) - E(MFE | s)  >= 0
 
     which is zero exactly when the target is a minimum-free-energy structure.
+
+    That is the MFE-tie criterion: it accepts a sequence whose MFE *ties* with
+    the target, including sequences with several co-optimal structures. The
+    stricter unique-MFE (uMFE) criterion, which is what Eterna and SAMFEO
+    report, additionally requires the target to be the ONLY minimum-free-energy
+    structure. `hits` applies the tie criterion (cheap, vectorised, used inside
+    every search loop); `unique_mfe` applies the strict one and is meant to be
+    run once over the verified solutions a search returns, because it costs a
+    suboptimal-structure enumeration per sequence.
     """
 
     _pools: dict[str, ProcessPoolExecutor] = {}
@@ -383,8 +414,38 @@ class FoldingOracle:
         gaps = np.maximum(self.gaps(seqs), 0.0)
         return -gaps / (GAS_CONSTANT_T * beta), gaps
 
+    def unique_mfe(self, seqs) -> np.ndarray:
+        """Boolean mask: is the target the UNIQUE minimum-free-energy structure?
+
+        Enumerates the co-optimal structures (`subopt` at delta 0) and requires
+        the target to be the only one. Expensive -- apply it to a search's
+        verified solutions, never inside a search loop.
+        """
+        strings = arrays_to_sequences(np.atleast_2d(np.asarray(seqs)))
+        if not strings:
+            return np.zeros(0, dtype=bool)
+        return np.array([_is_unique_mfe(s, self.target) for s in strings])
+
     def reset_counter(self) -> None:
         self.n_folds = self.n_lookups = 0
+
+    def clear_cache(self) -> None:
+        """Drop every stored fold.
+
+        A cache shared across methods makes whichever method runs second look
+        faster by exactly the work the first one already paid for, and
+        `reset_counter` alone does not undo that -- it zeroes the bookkeeping
+        while leaving the stored results in place. Every compute-matched
+        measurement starts here.
+        """
+        if self._cache is not None:
+            self._cache = {}
+        self.reset_counter()
+
+    def fresh(self) -> "FoldingOracle":
+        """An oracle on the same target with an empty cache, sharing the pool."""
+        return FoldingOracle(self.target, workers=self.workers,
+                             cache=self._cache is not None)
 
     def cache_info(self) -> str:
         avoided = self.n_lookups - self.n_folds
@@ -687,19 +748,25 @@ def candidates_adaptive_walk(oracle, rng, batch_size: int = 256,
             gaps[solved] = oracle.gaps(restart)
 
 
-def candidates_rnainverse(oracle, rng, batch_size: int = 8):
-    """RNAinverse (Hofacker et al. 1994).
+def candidates_rnainverse(oracle, rng, batch_size: int = 1):
+    """RNAinverse (Hofacker et al. 1994): one adaptive-walk restart per yield.
 
-    A small batch on purpose: each call is a full restart and the harness can
-    only check the clock between yields, so a large batch overshoots.
+    `batch_size` is ignored, and `FIXED_BATCH` stops the harness overriding it.
+    This is not a tuning preference: each yield is a full `inverse_fold` call
+    that cannot be interrupted, and the harness only looks at the clock between
+    yields, so a batch of n restarts can overrun the budget by n-1 of them. An
+    earlier version of this benchmark let `calibrate_batch` raise the batch to
+    2,048 restarts, and the first batch alone ran for 673-4,799 s against a
+    600 s budget -- the resulting RNAinverse numbers say nothing about what was
+    ready at the cutoff. One restart per yield makes the overrun at most one
+    restart, and `run_under_budget` records the time each one took.
     """
     import RNA
 
     while True:
-        starts = sample_uniform(oracle.table, batch_size, rng)
-        designed = [RNA.inverse_fold(array_to_sequence(s), oracle.target)[0]
-                    for s in starts]
-        yield np.array([sequence_to_array(d) for d in designed])
+        start = array_to_sequence(sample_uniform(oracle.table, 1, rng)[0])
+        designed, _distance = RNA.inverse_fold(start, oracle.target)
+        yield np.array([sequence_to_array(designed)])
 
 
 def adaptive_walk(oracle, rng, n_walkers: int = 256, n_steps: int = 300,
@@ -735,7 +802,57 @@ GENERATOR_LABELS = {
     "boltzmann": "Boltzmann (RNARedPrint)",
     "rnainverse": "RNAinverse (Hofacker 1994)",
     "adaptive_walk": "adaptive walk (local search)",
+    "samfeo": "SAMFEO (Zhou et al. 2023)",
+    "learna": "LEARNA (Runge et al. 2019)",
+    "meta-learna": "Meta-LEARNA (Runge et al. 2019)",
 }
+
+# Generators whose batch size is a property of the method, not a tuning knob.
+# `run_under_budget` must not calibrate these: see `candidates_rnainverse`.
+FIXED_BATCH = {
+    "rnainverse": 1,
+    "samfeo": 1,
+    "learna": 1,
+    "meta-learna": 1,
+}
+
+# Comparators that are not importable in this environment and are driven as
+# subprocesses. Kept as a set so `budget` and `eterna` can offer them without
+# the rest of the benchmark depending on them being installed.
+EXTERNAL_METHODS = ("samfeo", "learna", "meta-learna")
+
+
+def external_generator(key: str):
+    """Comparators that shell out to a third-party tool, imported on demand so
+    the rest of the benchmark runs without them installed.
+
+    Availability is checked HERE, not inside the generator. A generator only
+    runs its body on the first `next()`, which is already inside the timed
+    section -- so a missing checkout would surface as a crash mid-comparison,
+    after the other methods had run, instead of as a skip the caller can
+    report and continue past.
+    """
+    if key == "samfeo":
+        import samfeo
+
+        ok, why = samfeo.available()
+        if not ok:
+            raise RuntimeError(why)
+        return samfeo.candidates_samfeo
+
+    if key in ("learna", "meta-learna"):
+        import learna
+
+        ok, why = learna.available(key)
+        if not ok:
+            raise RuntimeError(why)
+
+        def factory(oracle, rng, batch_size: int = 1, _variant=key):
+            return learna.candidates_learna(oracle, rng, variant=_variant)
+
+        return factory
+
+    raise KeyError(key)
 
 # -------------------------------------------------------------------------
 # Compute-matched budget harness
@@ -764,17 +881,191 @@ def calibrate_batch(oracle, rng, seconds: float, probe: int = 32,
     return int(np.clip(0.02 * seconds / per_sequence, low, high))
 
 
+def bootstrap_ci(values, statistic=np.median, repeats: int = 10_000,
+                 level: float = 0.95, seed: int = 0) -> dict:
+    """Percentile bootstrap interval for a statistic of one sample.
+
+    Used for per-target medians across seeds. With five seeds the interval is
+    wide, and that is the point: a wide interval reported honestly is worth
+    more than a point estimate that reads as precise.
+    """
+    sample = np.asarray(values, dtype=float)
+    if len(sample) == 0:
+        return {"point": None, "low": None, "high": None, "n": 0}
+    if len(sample) == 1:
+        point = float(statistic(sample))
+        return {"point": point, "low": point, "high": point, "n": 1}
+
+    rng = np.random.default_rng(seed)
+    draws = rng.choice(sample, size=(repeats, len(sample)), replace=True)
+    estimates = np.apply_along_axis(statistic, 1, draws)
+    tail = (1.0 - level) / 2.0
+
+    return {"point": float(statistic(sample)),
+            "low": float(np.quantile(estimates, tail)),
+            "high": float(np.quantile(estimates, 1.0 - tail)),
+            "n": len(sample)}
+
+
+def paired_comparison(method_values: dict, reference_values: dict,
+                      seed: int = 0) -> dict:
+    """Compare two methods across targets, pairing on the target.
+
+    Paired, because targets differ from each other far more than methods do:
+    an unpaired test across a target set spanning 12 to 193 nt is dominated by
+    the spread between targets and answers a question nobody asked. The unit
+    of analysis is the target, so n is the number of targets, not the number
+    of runs.
+
+    Reports the Wilcoxon signed-rank test when scipy is available, and always
+    reports the exact sign test, which needs no distributional assumption and
+    is what a reader can check by hand against the per-target table.
+    """
+    targets = sorted(set(method_values) & set(reference_values))
+    if not targets:
+        return {"targets": 0, "usable": False}
+
+    left = np.array([method_values[t] for t in targets], dtype=float)
+    right = np.array([reference_values[t] for t in targets], dtype=float)
+    differences = left - right
+
+    wins = int((differences > 0).sum())
+    losses = int((differences < 0).sum())
+    ties = int((differences == 0).sum())
+
+    result = {
+        "targets": len(targets), "usable": True,
+        "target_names": targets,
+        "wins": wins, "losses": losses, "ties": ties,
+        "median_difference": float(np.median(differences)),
+        "difference_ci": bootstrap_ci(differences, np.median, seed=seed),
+        "sign_test_p": sign_test(wins, losses),
+    }
+
+    # Ratios only where the reference found something. A ratio against zero is
+    # not a large number, it is undefined, and averaging it in as one inflates
+    # the headline by exactly the targets where the comparison is weakest.
+    ratios = [l / r for l, r in zip(left, right) if r > 0]
+    result["ratio_targets"] = len(ratios)
+    result["reference_zero_targets"] = int((right == 0).sum())
+    if ratios:
+        result["ratio_min"] = float(min(ratios))
+        result["ratio_max"] = float(max(ratios))
+        result["ratio_median"] = float(np.median(ratios))
+        result["ratio_ci"] = bootstrap_ci(ratios, np.median, seed=seed)
+
+    try:
+        from scipy.stats import wilcoxon
+
+        if len(differences) >= 5 and np.any(differences != 0):
+            statistic, pvalue = wilcoxon(left, right)
+            result["wilcoxon"] = {"statistic": float(statistic),
+                                  "p": float(pvalue)}
+    except ImportError:
+        result["wilcoxon"] = None
+
+    return result
+
+
+def sign_test(wins: int, losses: int) -> float:
+    """Exact two-sided sign test. No scipy, no approximation, no table."""
+    from math import comb
+
+    trials = wins + losses
+    if trials == 0:
+        return 1.0
+
+    extreme = min(wins, losses)
+    tail = sum(comb(trials, k) for k in range(extreme + 1)) / 2 ** trials
+    return float(min(1.0, 2.0 * tail))
+
+
+def diversity_at_n(sequences, n: int, repeats: int = 20,
+                   seed: int = 0) -> dict:
+    """Mean percentage of positions that differ, over equal-sized subsamples.
+
+    Diversity has to be compared at a FIXED sample size or it measures nothing
+    but yield: draw 8,000 solutions and 20 of them, and the larger set spreads
+    further for arithmetic reasons. So every method is scored on `n` of its
+    distinct solutions, drawn `repeats` times, and a method that never found
+    `n` is reported as `enough=False` rather than quietly compared at whatever
+    it did find.
+    """
+    pool = np.atleast_2d(np.asarray(
+        [sequence_to_array(s) for s in sequences]
+        if sequences and isinstance(sequences[0], str) else sequences))
+
+    if n < 2 or len(pool) < n:
+        return {"n": n, "repeats": 0, "enough": False, "available": len(pool),
+                "mean_percent_differing": None, "std": None}
+
+    rng = np.random.default_rng(seed)
+    scores = []
+    for _ in range(repeats):
+        sample = pool[rng.choice(len(pool), n, replace=False)]
+        differs = sample[:, None, :] != sample[None, :, :]
+        upper = np.triu_indices(n, k=1)
+        scores.append(float(differs.sum(axis=2)[upper].mean()
+                            / pool.shape[1] * 100.0))
+
+    return {"n": n, "repeats": repeats, "enough": True,
+            "available": len(pool),
+            "mean_percent_differing": float(np.mean(scores)),
+            "std": float(np.std(scores))}
+
+
+def batch_durations(batch_ends: list[tuple[float, int]]) -> list[float]:
+    """How long each individual batch took, from cumulative end times."""
+    starts = [0.0] + [end for end, _ in batch_ends[:-1]]
+    return [end - start for (end, _), start in zip(batch_ends, starts)]
+
+
+def solutions_at(result: dict, cutoff: float) -> int:
+    """Distinct solutions a run had completed by `cutoff` seconds.
+
+    The honest answer when a method's single step overruns the budget: count
+    only the batches that finished in time. A method whose first batch ends
+    after the cutoff reported nothing at the cutoff, whatever it printed later.
+    """
+    done = [n for end, n in result.get("batch_ends", []) if end <= cutoff]
+    return done[-1] if done else 0
+
+
 def run_under_budget(label: str, factory, oracle, seconds: float, rng,
                      batch_size: int | None = None,
-                     max_timeline: int = 20_000) -> dict:
-    oracle.reset_counter()
+                     max_timeline: int = 20_000,
+                     keep_solutions: int = 2000,
+                     check_unique_mfe: bool = True,
+                     umfe_seconds: float | None = None) -> dict:
+    """One method, one wall-clock budget, on a cache that starts empty.
+
+    Everything a compute-matched comparison has to control lives here:
+
+    * the fold cache is cleared first, so no method inherits the folds another
+      one paid for (counters alone would hide the reuse, not prevent it);
+    * `batch_size` is calibrated only for methods that accept one -- see
+      `FIXED_BATCH`;
+    * per-batch wall-clock times are recorded, so "how many results were ready
+      at the cutoff" is answerable afterwards even for a method whose single
+      step overruns the budget;
+    * the solutions themselves are kept (up to `keep_solutions`) so diversity
+      can be measured on the same footing for every method, after the fact;
+    * every solution is re-verified under the strict unique-MFE criterion,
+      outside the timed section -- that verification is a measurement of the
+      result, not part of the search, and is excluded from `elapsed`.
+    """
+    oracle.clear_cache()
 
     if batch_size is None:
         batch_size = calibrate_batch(oracle, rng, seconds)
+        oracle.clear_cache()            # the probe folds are not the method's
 
     started = time.time()
-    seen: set[bytes] = set()
+    seen: dict[bytes, np.ndarray] = {}
     timeline: list[tuple[float, int]] = [(0.0, 0)]
+    batch_ends: list[tuple[float, int]] = []
+    batch_count, stride = 0, 1
+    last_end, slowest = 0.0, 0.0
     n_candidates = 0
 
     try:
@@ -789,20 +1080,51 @@ def run_under_budget(label: str, factory, oracle, seconds: float, rng,
         for row in batch[oracle.hits(batch)]:
             key = row.astype(np.int8).tobytes()
             if key not in seen:
-                seen.add(key)
+                seen[key] = row.copy()
                 if len(timeline) < max_timeline:
                     timeline.append((time.time() - started, len(seen)))
 
         elapsed = time.time() - started
         if timeline[-1][0] < elapsed:
             timeline.append((elapsed, len(seen)))
+        # Thinned, never truncated. Dropping batch ends past a cap would make
+        # `solutions_at` report whatever the run had reached at the cap and
+        # call it the total -- a silent undercount on exactly the fast methods
+        # the comparison is about. Halving the stride instead keeps the record
+        # spanning the whole run at bounded size.
+        batch_count += 1
+        slowest = max(slowest, elapsed - last_end)
+        last_end = elapsed
+        if batch_count % stride == 0:
+            batch_ends.append((elapsed, len(seen)))
+            if len(batch_ends) >= max_timeline:
+                batch_ends = batch_ends[::2]
+                stride *= 2
+
         if elapsed >= seconds:
             break
 
     elapsed = time.time() - started
-    return {
+    if batch_count and (not batch_ends or batch_ends[-1][1] != len(seen)):
+        batch_ends.append((elapsed, len(seen)))
+    solutions = (np.array(list(seen.values())) if seen
+                 else np.zeros((0, oracle.length), dtype=np.int64))
+
+    # Deterministic subsample, so the kept set is representative of the run
+    # rather than of its first minute.
+    keep = solutions
+    if keep_solutions and len(solutions) > keep_solutions:
+        picked = np.random.default_rng(0).choice(len(solutions),
+                                                 keep_solutions, replace=False)
+        keep = solutions[np.sort(picked)]
+
+    result = {
         "method": label,
         "batch_size": batch_size,
+        "n_batches": batch_count,
+        "batch_ends_stride": stride,
+        "first_batch_seconds": batch_ends[0][0] if batch_ends else None,
+        "slowest_batch_seconds": slowest if batch_count else None,
         "overshoot": max(0.0, elapsed - seconds),
         "distinct_solutions": len(seen),
         "candidates_evaluated": n_candidates,
@@ -810,7 +1132,56 @@ def run_under_budget(label: str, factory, oracle, seconds: float, rng,
         "elapsed": elapsed,
         "per_second": len(seen) / max(elapsed, 1e-9),
         "timeline": timeline,
+        "batch_ends": batch_ends,
+        "solutions": arrays_to_sequences(keep),
+        "solutions_are_subsample": len(keep) < len(solutions),
     }
+    # Verified on the retained subsample, which is itself a uniform draw from
+    # the run's solutions -- so the uMFE RATE is unbiased however many
+    # solutions the run found, while the work stays bounded by
+    # `keep_solutions`. Verifying all of them instead makes an easy target
+    # cost minutes of subopt enumeration for a result no reader needs to the
+    # last digit.
+    result.update(verify_unique_mfe(oracle, keep, total=len(solutions),
+                                    enabled=check_unique_mfe,
+                                    seconds=umfe_seconds))
+    return result
+
+
+def verify_unique_mfe(oracle, sample, total: int | None = None,
+                      enabled: bool = True,
+                      seconds: float | None = None) -> dict:
+    """Re-verify MFE-tie solutions under the strict unique-MFE criterion.
+
+    Reported as a count, a rate, and how many sequences the rate came from, so
+    a reader can see both numbers and how solid each is: the tie count is what
+    the search optimised, the uMFE count is what Eterna and SAMFEO report.
+    `umfe_exact` is true only when every solution of the run was checked; when
+    the rate comes from a subsample, `umfe_solutions` is an extrapolation and
+    says so rather than passing for a count.
+    """
+    total = len(sample) if total is None else total
+
+    if not enabled:
+        return {"umfe_solutions": None, "umfe_rate": None, "umfe_checked": 0,
+                "umfe_exact": False, "umfe_seconds": 0.0}
+    if total == 0 or len(sample) == 0:
+        return {"umfe_solutions": 0, "umfe_rate": None, "umfe_checked": 0,
+                "umfe_exact": True, "umfe_seconds": 0.0}
+
+    checked, unique, started = 0, 0, time.time()
+
+    for row in sample:
+        unique += int(bool(oracle.unique_mfe(row)[0]))
+        checked += 1
+        if seconds is not None and time.time() - started >= seconds:
+            break
+
+    exact = checked == total
+    rate = unique / checked
+    return {"umfe_solutions": unique if exact else int(round(rate * total)),
+            "umfe_rate": rate, "umfe_checked": checked, "umfe_exact": exact,
+            "umfe_seconds": time.time() - started}
 
 
 def break_even(train_seconds: float, trained_rate: float,

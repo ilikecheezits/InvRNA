@@ -8,7 +8,10 @@
     python run.py sweep --list               # how many array tasks
     python run.py sweep --task-id 7
     python run.py amortized --family junction
-    python run.py eterna --shard 0 --n-shards 10
+    python run.py eterna --method gflownet_training --shard 0 --n-shards 10
+    python run.py compare --reference 'SAMFEO (Zhou et al. 2023)'
+    python run.py tables                     # the paper's numbers, from the data
+    python run.py verify                     # re-fold every saved solution
     python run.py figures
     python run.py summary
 
@@ -28,6 +31,7 @@ import itertools
 import json
 import os
 import platform
+import re
 import socket
 import subprocess
 import sys
@@ -39,6 +43,12 @@ import rnagfn as R
 
 HARD_FALLBACK = ["junction_d4_s3", "junction_d5_s3", "junction_d3_s3",
                  "chain_m4_s4"]
+
+# The frozen benchmark target list. Written once, before the comparison runs,
+# and read by default from then on -- a target set chosen after seeing results
+# is not a target set, it is an outcome.
+TARGET_LIST = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "benchmark", "targets.txt")
 
 
 # --------------------------------------------------------------------------
@@ -266,37 +276,90 @@ def cmd_designability(args) -> None:
          args, "designability", args.tag)
 
 
-def cmd_budget(args) -> None:
-    """Compute-matched comparison. The experiment that decides the paper.
+def prespecified_targets(args, catalogue: dict) -> list[str]:
+    """Which targets the comparison runs on, in a fixed order.
 
-    Every method gets the same wall-clock budget, every candidate is verified,
-    and solutions are deduplicated -- raw hit counts can be inflated by
-    resampling what you already found. Two phases: training inside the budget
-    (the number for a one-off design job) and training paid up front (the
-    number if the model is reused).
+    Priority: an explicit --target, then a --targets-file, then the frozen
+    benchmark list if one exists, and only then the hardest target by baseline
+    hit rate. That last route is the one to avoid for the headline: ranking
+    targets by the same baseline rates that go on to enter the comparison
+    selects for targets where the baseline had an unlucky run, which inflates
+    the gap all by itself.
     """
-    catalogue = R.load_targets(include_taneda=not args.no_taneda,
-                               max_length=args.max_length)
-    name = args.target or (rank_hardest(args.out, 1) or [None])[0]
-    if name is None:
-        raise SystemExit("no --target given and no hitrate results to rank by")
-    structure = catalogue[name]
+    if args.target:
+        chosen = [args.target]
+    elif args.targets_file:
+        chosen = read_target_list(args.targets_file)
+    elif os.path.exists(TARGET_LIST):
+        print(f"using the frozen target list {TARGET_LIST}")
+        chosen = read_target_list(TARGET_LIST)
+    else:
+        chosen = rank_hardest(args.out, 1) or []
+        if chosen:
+            print("WARNING: no target list; falling back to the hardest "
+                  "target by baseline hit rate. That selection is circular "
+                  "for a headline comparison -- see benchmark/README.md.")
 
-    oracle = R.FoldingOracle(structure, workers=args.workers)
-    print(f"target {name} ({len(structure)} nt), {args.seconds:.0f}s per method")
-    print(f"methods: {args.methods}\n")
+    missing = [n for n in chosen if n not in catalogue]
+    if missing:
+        raise SystemExit(f"not in the catalogue (raise --max-length?): {missing}")
+    if not chosen:
+        raise SystemExit("no --target, no --targets-file, and no hitrate "
+                         "results to rank by")
+    return chosen
+
+
+def read_target_list(path: str) -> list[str]:
+    """One target name per line; blank lines and # comments ignored."""
+    with open(path) as handle:
+        return [line.split("#")[0].strip() for line in handle
+                if line.split("#")[0].strip()]
+
+
+def budget_replicate(args, name: str, structure: str, seed: int) -> dict:
+    """One target, one seed: every method under the same budget.
+
+    Each method gets a FRESH oracle. A shared one hands the second method
+    every fold the first one already paid for, and because the reuse shows up
+    as speed rather than as an error there is nothing in the output to notice
+    it by. The process pool is shared (it holds no cache), so the isolation
+    costs startup time, not worker processes.
+    """
+    def new_oracle() -> R.FoldingOracle:
+        return R.FoldingOracle(structure, workers=args.workers)
 
     results, train_seconds = [], None
+    umfe_cap = args.umfe_seconds if args.umfe_seconds > 0 else None
+
+    def record(result: dict) -> None:
+        results.append(result)
+        at_cutoff = R.solutions_at(result, args.seconds)
+        umfe = result.get("umfe_solutions")
+        note = "" if at_cutoff == result["distinct_solutions"] else \
+            f"  ({at_cutoff:,} by {args.seconds:.0f}s)"
+        print(f"  {result['method']:<32} "
+              f"{result['distinct_solutions']:>7,} distinct"
+              + (f"  {umfe:>7,} uMFE" if umfe is not None else "")
+              + note)
 
     for key in args.methods:
-        if key not in R.CANDIDATE_GENERATORS:
+        if key in R.CANDIDATE_GENERATORS:
+            generator = R.CANDIDATE_GENERATORS[key]
+        elif key in R.EXTERNAL_METHODS:
+            try:
+                generator = R.external_generator(key)
+            except Exception as error:         # not installed: say so, go on
+                print(f"  {R.GENERATOR_LABELS[key]:<32} SKIPPED ({error})")
+                continue
+        else:
             continue
-        result = R.run_under_budget(
-            R.GENERATOR_LABELS[key], R.CANDIDATE_GENERATORS[key], oracle,
-            args.seconds, np.random.default_rng(args.seed))
-        results.append(result)
-        print(f"  {result['method']:<32} "
-              f"{result['distinct_solutions']:>7,} distinct")
+
+        record(R.run_under_budget(
+            R.GENERATOR_LABELS[key], generator, new_oracle(),
+            args.seconds, np.random.default_rng(seed),
+            batch_size=R.FIXED_BATCH.get(key),
+            check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
+            keep_solutions=args.keep_solutions))
 
     if any(m.startswith("gflownet") for m in args.methods):
         import torch
@@ -305,37 +368,41 @@ def cmd_budget(args) -> None:
         cfg = R.gflownet_from_args(args).replace(log_every=0)
 
         if "gflownet_training" in args.methods:
-            result = R.run_under_budget(
+            record(R.run_under_budget(
                 "GFlowNet (training included)",
                 lambda o, r, batch_size=512: gflownet_generator(
-                    o, r, cfg, seed=args.seed, workers=args.workers,
+                    o, r, cfg, seed=seed, workers=args.workers,
                     batch_size=batch_size),
-                oracle, args.seconds, np.random.default_rng(args.seed))
-            results.append(result)
-            print(f"  {result['method']:<32} "
-                  f"{result['distinct_solutions']:>7,} distinct")
+                new_oracle(), args.seconds, np.random.default_rng(seed),
+                check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
+                keep_solutions=args.keep_solutions))
 
         if "gflownet_inference" in args.methods:
-            torch.manual_seed(args.seed)
+            torch.manual_seed(seed)
+            train_oracle = new_oracle()
             trainer = TrajectoryBalanceTrainer(build_policy(structure, cfg),
                                                cfg, workers=args.workers)
-            trainer.oracles[structure] = oracle
+            trainer.oracles[structure] = train_oracle
             started = time.time()
             trainer.fit(structure)
             train_seconds = time.time() - started
             print(f"  (training took {train_seconds:.0f}s)")
+
+            # The trained policy samples against its own fresh oracle, so the
+            # inference-only number does not inherit training's folds either.
+            inference_oracle = new_oracle()
+            trainer.oracles[structure] = inference_oracle
 
             def trained(o, r, batch_size=512):
                 while True:
                     yield trainer.sample(structure, batch_size,
                                          chunk_size=batch_size)
 
-            result = R.run_under_budget("GFlowNet (inference only)", trained,
-                                        oracle, args.seconds,
-                                        np.random.default_rng(args.seed))
-            results.append(result)
-            print(f"  {result['method']:<32} "
-                  f"{result['distinct_solutions']:>7,} distinct")
+            record(R.run_under_budget(
+                "GFlowNet (inference only)", trained, inference_oracle,
+                args.seconds, np.random.default_rng(seed),
+                check_unique_mfe=not args.no_umfe, umfe_seconds=umfe_cap,
+                keep_solutions=args.keep_solutions))
 
     analysis = None
     inference = [r for r in results if r["method"] == "GFlowNet (inference only)"]
@@ -343,20 +410,95 @@ def cmd_budget(args) -> None:
     if inference and baselines and train_seconds is not None:
         analysis = R.break_even(train_seconds, inference[0]["per_second"],
                                 max(r["per_second"] for r in baselines))
-        if analysis["reachable"]:
-            print(f"\nbreak-even at ~{analysis['solutions']:.0f} solutions: "
-                  f"beyond that, {train_seconds:.0f}s of training pays off.")
-        else:
-            print("\nThe trained policy is SLOWER per second than the best "
-                  "baseline, so there\nis no break-even on a single target. "
-                  "The per-target claim is dead and\namortisation across "
-                  "targets is the only remaining story.")
+
+    return {"target": name, "structure": structure, "seed": seed,
+            "train_seconds": train_seconds, "break_even": analysis,
+            "results": results}
+
+
+def cmd_budget(args) -> None:
+    """Compute-matched comparison. The experiment that decides the paper.
+
+    Every method gets the same wall-clock budget on a fresh fold cache, every
+    candidate is verified under both acceptance rules, and solutions are
+    deduplicated -- raw hit counts can be inflated by resampling what you
+    already found. Two phases: training inside the budget (the number for a
+    one-off design job) and training paid up front (the number if the model is
+    reused).
+
+    `--seeds` runs independent replicates of the whole comparison. One seed per
+    target cannot separate a method difference from run-to-run variation, and
+    that is the headline claim.
+    """
+    catalogue = R.load_targets(include_taneda=not args.no_taneda,
+                               max_length=args.max_length)
+    seeds = args.seeds or [args.seed]
+
+    # A (target, seed) grid, so the whole campaign is one Slurm array and a
+    # failed cell is rerunnable on its own. --target still runs one target
+    # with every seed in sequence, which is what a pilot wants.
+    grid = [(name, seed)
+            for name in prespecified_targets(args, catalogue)
+            for seed in seeds]
+
+    if args.list:
+        print(f"{len(grid)} tasks  ->  #SBATCH --array=0-{len(grid) - 1}")
+        for index, (name, seed) in enumerate(grid):
+            print(f"  {index:>3}  {name:<22} seed {seed}")
+        return
+
+    if args.task_id is not None:
+        if not 0 <= args.task_id < len(grid):
+            raise SystemExit(f"--task-id {args.task_id} outside 0-{len(grid) - 1}")
+        name, seed = grid[args.task_id]
+        seeds = [seed]
+    else:
+        names = sorted({n for n, _ in grid})
+        if len(names) != 1:
+            raise SystemExit(
+                f"{len(names)} targets selected. Run them as an array "
+                f"(--task-id, see --list) or pick one with --target.")
+        name = names[0]
+
+    structure = catalogue[name]
+    print(f"target {name} ({len(structure)} nt), {args.seconds:.0f}s per method")
+    print(f"methods: {args.methods}")
+    print(f"seeds:   {seeds}\n")
+
+    replicates = []
+    for seed in seeds:
+        print(f"seed {seed}")
+        replicates.append(budget_replicate(args, name, structure, seed))
+        print()
+
+    for replicate in replicates:
+        analysis = replicate["break_even"]
+        if analysis and analysis["reachable"]:
+            print(f"seed {replicate['seed']}: break-even at "
+                  f"~{analysis['solutions']:.0f} solutions.")
+        elif analysis:
+            print(f"seed {replicate['seed']}: the trained policy is SLOWER per "
+                  f"second than the best baseline -- no single-target "
+                  f"break-even.")
 
     R.FoldingOracle.shutdown_pools()
+
+    # The flat `results` key is kept so existing figures and exports keep
+    # working: it holds the FIRST replicate, and `replicates` holds them all.
     save({"experiment": "budget", "meta": metadata(args), "target": name,
           "structure": structure, "seconds": args.seconds,
-          "train_seconds": train_seconds, "break_even": analysis,
-          "results": results}, args, "budget", args.tag or name)
+          "seeds": seeds, "replicates": replicates,
+          "train_seconds": replicates[0]["train_seconds"],
+          "break_even": replicates[0]["break_even"],
+          "results": replicates[0]["results"]},
+         args, "budget",
+         # The seed is part of the run's identity: without it every cell of
+         # an array writes budget_<target>.json and only the last one to
+         # finish survives, which is how a five-seed campaign silently
+         # becomes a one-seed campaign.
+         "_".join(filter(None, [
+             args.tag or name,
+             f"seed{seeds[0]}" if args.task_id is not None else ""])))
 
 
 def sweep_tasks(args) -> list[tuple[dict, int]]:
@@ -525,55 +667,114 @@ def cmd_amortized(args) -> None:
          args, "amortized", args.tag or args.family)
 
 
+def eterna_generator(args, method: str):
+    """(label, factory, fixed batch size) for one Eterna method.
+
+    The GFlowNet has to be runnable here. An earlier version of this command
+    hard-wired the adaptive walk, and its puzzle counts were then reported as
+    the model's -- so the method now comes from `--method`, and the name of
+    whatever actually ran is written into every result file.
+    """
+    if method in R.CANDIDATE_GENERATORS:
+        return (R.GENERATOR_LABELS[method], R.CANDIDATE_GENERATORS[method],
+                R.FIXED_BATCH.get(method))
+
+    if method in R.EXTERNAL_METHODS:
+        return (R.GENERATOR_LABELS[method], R.external_generator(method),
+                R.FIXED_BATCH.get(method))
+
+    if method == "gflownet_training":
+        from model import gflownet_generator
+
+        cfg = R.gflownet_from_args(args).replace(log_every=0)
+
+        def factory(oracle, rng, batch_size: int = 512):
+            return gflownet_generator(oracle, rng, cfg, seed=args.seed,
+                                      workers=args.workers,
+                                      batch_size=batch_size)
+
+        return "GFlowNet (training included)", factory, None
+
+    raise SystemExit(f"unknown --method {method!r}")
+
+
 def cmd_eterna(args) -> None:
     """Eterna100 with a negative control.
 
     Puzzles never solved under the unique-MFE criterion are the control: a
     method reporting a solution there is either making a discovery or has a
-    bug. Self-correcting, because every claimed solution is re-verified.
+    bug. Self-correcting, because every claimed solution is re-verified -- and
+    re-verified under BOTH rules, because the published Eterna counts are uMFE
+    counts and this project's search optimises the weaker MFE tie. Reporting a
+    tie-count against an Eterna uMFE column compares two different quantities.
     """
+    label, factory, fixed_batch = eterna_generator(args, args.method)
+
     frame = R.eterna100()
+    skipped = int((frame["length"] > args.max_puzzle_length).sum())
     frame = frame[frame["length"] <= args.max_puzzle_length]
     subset = frame.iloc[args.shard::args.n_shards]
+    print(f"method: {label}")
     print(f"shard {args.shard}/{args.n_shards}: {len(subset)} puzzles "
-          f"({int((subset['solved_umfe'] == 0).sum())} never solved)\n")
+          f"({int((subset['solved_umfe'] == 0).sum())} never solved)")
+    if skipped:
+        print(f"NOT RUN: {skipped} puzzles longer than "
+              f"{args.max_puzzle_length} nt. Any 'of 100' claim must either "
+              f"raise --max-puzzle-length or count these as failures.")
+    print()
 
     rows = []
     for row in subset.itertuples():
         oracle = R.FoldingOracle(row.structure, workers=args.workers)
         result = R.run_under_budget(
-            "adaptive walk", R.candidates_adaptive_walk, oracle, args.seconds,
-            np.random.default_rng(args.seed + int(row.puzzle)))
+            label, factory, oracle, args.seconds,
+            np.random.default_rng(args.seed + int(row.puzzle)),
+            batch_size=fixed_batch, check_unique_mfe=not args.no_umfe,
+            umfe_seconds=args.umfe_seconds if args.umfe_seconds > 0 else None,
+            keep_solutions=args.keep_solutions)
+        umfe = result.get("umfe_solutions") or 0
         rows.append({"puzzle": int(row.puzzle), "name": row.name,
-                     "length": int(row.length),
+                     "length": int(row.length), "method": label,
                      "known_solvable_umfe": bool(row.solved_umfe),
                      "known_solvable_mfe": bool(row.solved_mfe),
                      "n_distinct": result["distinct_solutions"],
-                     "solved_here": result["distinct_solutions"] > 0})
+                     "n_umfe": umfe,
+                     "umfe_exact": result.get("umfe_exact"),
+                     "solved_here": result["distinct_solutions"] > 0,
+                     "solved_here_umfe": umfe > 0,
+                     "examples": result["solutions"][:5]})
         flag = "" if row.solved_umfe else "   <- NEGATIVE CONTROL"
         print(f"  #{row.puzzle:>3} {row.name[:38]:<40} "
-              f"{result['distinct_solutions']:>6} distinct{flag}")
+              f"{result['distinct_solutions']:>6} distinct  "
+              f"{umfe:>6} uMFE{flag}")
 
     solvable = [r for r in rows if r["known_solvable_umfe"]]
     unsolved = [r for r in rows if not r["known_solvable_umfe"]]
-    breaches = [r for r in unsolved if r["solved_here"]]
+    breaches = [r for r in unsolved if r["solved_here_umfe"]]
 
     print(f"\nknown-solvable: {sum(r['solved_here'] for r in solvable)}"
-          f"/{len(solvable)} solved")
-    print(f"negative control: {len(breaches)}/{len(unsolved)} reported solved")
+          f"/{len(solvable)} solved (MFE tie), "
+          f"{sum(r['solved_here_umfe'] for r in solvable)}/{len(solvable)} "
+          f"under the published uMFE rule")
+    print(f"negative control: {len(breaches)}/{len(unsolved)} reported solved "
+          f"under the uMFE rule")
     if breaches:
-        print("  Every solution was re-verified, so this is not a scoring "
-              "slip. It is\n  either a real finding or a criterion difference: "
-              "we accept the target as\n  *an* MFE structure, while "
-              "solved_umfe needs the UNIQUE one. Check that\n  before claiming "
+        print("  Every solution was re-verified under the strict rule, so a "
+              "criterion\n  difference no longer explains this. Check the "
+              "puzzle list and the folder\n  version before claiming "
               "anything.")
         for r in breaches:
             print(f"    #{r['puzzle']} {r['name']}")
 
     R.FoldingOracle.shutdown_pools()
     save({"experiment": "eterna", "meta": metadata(args),
-          "seconds": args.seconds, "rows": rows}, args, "eterna",
-         args.tag or (f"shard{args.shard:02d}" if args.n_shards > 1 else ""))
+          "method": label, "method_key": args.method,
+          "seconds": args.seconds, "puzzles_not_run": skipped,
+          "max_puzzle_length": args.max_puzzle_length,
+          "rows": rows}, args, "eterna",
+         "_".join(filter(None, [
+             args.tag or args.method,
+             f"shard{args.shard:02d}" if args.n_shards > 1 else ""])))
 
 
 def cmd_smoke(args) -> None:
@@ -621,11 +822,72 @@ def cmd_smoke(args) -> None:
     else:
         print(f"  [--] no solution in 40 steps (best gap {best:.2f}); fine")
 
+    print("acceptance criteria")
+    tie_only = "GGGAGGGAAAACCCAGGGAAAACCCACCC"
+    if len(tie_only) == len(structure):
+        tie = bool(oracle.hits(R.sequence_to_array(tie_only))[0])
+        unique = bool(oracle.unique_mfe(R.sequence_to_array(tie_only))[0])
+        check(f"uMFE check runs and is no weaker than the tie check "
+              f"(tie={tie}, uMFE={unique})", tie or not unique)
+    sample = R.sample_uniform(table, 64, rng)
+    strict = oracle.unique_mfe(sample)
+    loose = oracle.hits(sample)
+    check("no sequence passes uMFE while failing the MFE tie",
+          bool((~strict | loose).all()))
+
+    print("cache isolation")
+    oracle.clear_cache()
+    probe = R.sample_uniform(table, 32, rng)
+    oracle.gaps(probe)
+    first_folds = oracle.n_folds
+    oracle.gaps(probe)
+    check("a repeat lookup is served from the cache",
+          oracle.n_folds == first_folds)
+    oracle.clear_cache()
+    oracle.gaps(probe)
+    check("clear_cache actually drops the stored folds, not just the counters",
+          oracle.n_folds == first_folds)
+
     print("budget harness")
     result = R.run_under_budget("boltzmann", R.candidates_boltzmann, oracle,
-                                3.0, rng)
+                                3.0, rng, check_unique_mfe=False)
     check(f"harness respects its budget (overshoot {result['overshoot']:.1f}s)",
           result["overshoot"] < 0.5 * max(result["elapsed"], 1.0))
+    check("the harness starts each method on an empty cache",
+          result["folds"] == result["candidates_evaluated"])
+    check("solutions are kept for later re-verification",
+          len(result["solutions"]) == min(result["distinct_solutions"], 2000))
+    check("batch end times are recorded",
+          result["n_batches"] > 0 and len(result["batch_ends"]) > 0)
+    check("the last recorded batch end carries the run's full total",
+          result["batch_ends"][-1][1] == result["distinct_solutions"])
+    check("solutions_at(0) is zero", R.solutions_at(result, 0.0) == 0)
+    check("solutions_at(budget) does not exceed the total",
+          R.solutions_at(result, 3.0) <= result["distinct_solutions"])
+
+    print("fixed-batch methods")
+    check("RNAinverse is pinned to one restart per yield",
+          R.FIXED_BATCH.get("rnainverse") == 1)
+    calibrated = R.calibrate_batch(oracle, rng, 600.0)
+    check(f"an unpinned method would have been calibrated to {calibrated} "
+          f"(and RNAinverse must not be)", calibrated > 1)
+    inverse = R.run_under_budget(
+        "RNAinverse", R.candidates_rnainverse, oracle, 3.0, rng,
+        batch_size=R.FIXED_BATCH["rnainverse"], check_unique_mfe=False)
+    check(f"RNAinverse ran {inverse['n_batches']} restarts, one per yield",
+          inverse["batch_size"] == 1 and inverse["n_batches"] >= 1)
+
+    print("diversity")
+    pool = R.arrays_to_sequences(R.sample_uniform(table, 64, rng))
+    scored = R.diversity_at_n(pool, 10, repeats=5)
+    check("diversity at a fixed n is a percentage",
+          scored["enough"] and 0.0 <= scored["mean_percent_differing"] <= 100.0)
+    check("too small a pool is a shortfall, not a smaller comparison",
+          not R.diversity_at_n(pool[:3], 10)["enough"])
+
+    print("comparator")
+    ok, why = __import__("samfeo").available()
+    print(f"  [{'ok' if ok else '--'}] {why}")
 
     try:
         import torch
@@ -750,45 +1012,76 @@ def cmd_figures(args) -> None:
 
     # --- fig2: compute-matched ---------------------------------------------
     for payload in load(args.out, "budget"):
-        results = payload["results"]
+        replicates = payload.get("replicates") or [
+            {"seed": payload.get("meta", {}).get("args", {}).get("seed"),
+             "results": payload["results"]}]
+        budget = payload["seconds"]
         fig, axes = plt.subplots(1, 2, figsize=(12.5, 4.8))
 
-        for result in results:
+        # Left: one seed's trajectory, named. Overlaying every seed turns this
+        # panel into a thicket, and the panel is there to show the SHAPE of
+        # each method's accumulation, not to carry the comparison.
+        shown = replicates[0]
+        for result in shown["results"]:
             timeline = result["timeline"]
             axes[0].step([p[0] for p in timeline], [p[1] for p in timeline],
                          where="post", linewidth=2, label=result["method"],
                          color=METHOD_COLOURS.get(result["method"], MUTED))
+        axes[0].axvline(budget, color=INK, linewidth=0.8, linestyle=":")
         axes[0].set_xlabel("wall-clock seconds")
         axes[0].set_ylabel("distinct verified solutions")
-        axes[0].set_title(f"{payload['target']}: solutions per unit compute",
+        axes[0].set_title(f"{payload['target']}: solutions per unit compute "
+                          f"(seed {shown.get('seed')})",
                           loc="left", fontsize=10)
         axes[0].legend(fontsize=7.5, loc="upper left")
 
-        frame = pd.DataFrame([{k: v for k, v in r.items() if k != "timeline"}
-                              for r in results]).sort_values("distinct_solutions")
-        bars = axes[1].barh(range(len(frame)), frame["distinct_solutions"],
-                            height=0.6, zorder=3,
-                            color=[METHOD_COLOURS.get(m, MUTED)
-                                   for m in frame["method"]])
-        axes[1].set_yticks(range(len(frame)))
-        # A method whose own call cannot be interrupted mid-flight can run well
-        # past the budget (RNAinverse has gone to 4799s against 600s). Its rate
-        # is still honest, but a bar labelled "in 600s" would not be, so say on
-        # the tick how long it actually took.
-        budget = payload["seconds"]
+        # Right: the primary outcome. Bar = median across seeds of what the
+        # method had FINISHED by the cutoff; dots = the individual runs, so a
+        # bar resting on one run, or on two runs that disagree, cannot be
+        # mistaken for a settled difference.
+        rows = [{"method": r["method"], "seed": replicate.get("seed"),
+                 "count": R.solutions_at(r, budget), "elapsed": r["elapsed"]}
+                for replicate in replicates for r in replicate["results"]]
+        frame = pd.DataFrame(rows)
+        order = (frame.groupby("method")["count"].median()
+                 .sort_values().index.tolist())
+
+        medians = [frame.loc[frame["method"] == m, "count"].median()
+                   for m in order]
+        bars = axes[1].barh(range(len(order)), medians, height=0.6, zorder=3,
+                            color=[METHOD_COLOURS.get(m, MUTED) for m in order])
+        for position, method in enumerate(order):
+            part = frame[frame["method"] == method]
+            axes[1].scatter(part["count"],
+                            np.full(len(part), position), s=18, zorder=4,
+                            color=INK, alpha=0.75, linewidths=0)
+        axes[1].set_yticks(range(len(order)))
+        # A method whose own call cannot be interrupted mid-flight can run past
+        # the budget (RNAinverse has gone to 4799s against 600s). The bar
+        # already counts only the batches that finished in time; the tick says
+        # how long the method actually ran, so the two cannot be confused.
         labels = []
-        for result in frame.itertuples():
-            over = result.elapsed / budget
-            labels.append(f"{result.method}  [ran {result.elapsed:.0f}s]"
-                          if over > 1.1 else result.method)
+        for method in order:
+            longest = frame.loc[frame["method"] == method, "elapsed"].max()
+            labels.append(f"{method}  [ran {longest:.0f}s]"
+                          if longest > 1.1 * budget else method)
         axes[1].set_yticklabels(labels, fontsize=7.5)
-        axes[1].set_xlabel(f"distinct solutions in {payload['seconds']:.0f}s")
-        axes[1].set_title("Final count", loc="left", fontsize=10)
+        seeds = frame["seed"].nunique()
+        axes[1].set_xlabel(f"distinct solutions completed by {budget:.0f}s")
+        axes[1].set_title(f"Primary outcome: median of {seeds} "
+                          f"seed{'s' if seeds != 1 else ''}, dots are runs",
+                          loc="left", fontsize=10)
         axes[1].grid(axis="y", visible=False)
-        for bar, value in zip(bars, frame["distinct_solutions"]):
-            axes[1].text(bar.get_width() * 1.02,
-                         bar.get_y() + bar.get_height() / 2, f"{value:,}",
+        span = max(frame["count"].max(), 1)
+        for bar, method, value in zip(bars, order, medians):
+            # Past the widest run, not past the bar: otherwise the median
+            # label lands on top of the dots it is meant to summarise.
+            rightmost = max(bar.get_width(),
+                            frame.loc[frame["method"] == method, "count"].max())
+            axes[1].text(rightmost + 0.02 * span,
+                         bar.get_y() + bar.get_height() / 2, f"{value:,.0f}",
                          va="center", fontsize=7.5, color=MUTED)
+        axes[1].set_xlim(0, span * 1.18)
         # The budget is part of the identity of the run: taneda_28 was run at
         # both 600s and 300s, and a name keyed on the target alone silently
         # overwrote the 600s figure with the 300s one.
@@ -872,20 +1165,56 @@ def cmd_summary(args) -> None:
         print(pd.DataFrame(rows)[["target", "designable", "n_distinct",
                                   "reverified", "seconds"]].to_string(index=False))
 
+    runs = budget_runs(args.out)
+    if runs:
+        # The PRIMARY outcome, reported the one way the paper reports it:
+        # distinct verified solutions completed by the cutoff, median over
+        # independent seeds, per target. Anything else -- raw counts, a single
+        # seed, a ratio from the best target -- belongs to a secondary
+        # analysis, and mixing the two is how a headline range ends up
+        # disagreeing with its own table.
+        frame = pd.DataFrame([{k: v for k, v in r.items() if k != "solutions"}
+                              for r in runs])
+        section("budget: primary outcome (distinct solutions by the cutoff)")
+        table = (frame.pivot_table(index=["target", "method"],
+                                   values=["distinct_at_cutoff", "umfe"],
+                                   aggfunc="median")
+                 .join(frame.pivot_table(index=["target", "method"],
+                                         values="seed", aggfunc="nunique")
+                       .rename(columns={"seed": "seeds"})))
+        print(table.sort_values(["target", "distinct_at_cutoff"],
+                                ascending=[True, False]).to_string())
+
+        single = table[table["seeds"] < 2]
+        if len(single):
+            print(f"\n{len(single)} (target, method) cells rest on a single "
+                  f"seed. A ratio between two of those is not a measurement "
+                  f"of a method difference -- rerun with --seeds.")
+
+        overran = frame[frame["overshoot"] > 0.05 * frame["budget_seconds"]]
+        if len(overran):
+            print(f"\n{len(overran)} runs overran their budget by more than "
+                  f"5%:")
+            print(overran[["target", "method", "seed", "budget_seconds",
+                           "elapsed", "slowest_batch_seconds"]]
+                  .to_string(index=False))
+
+        estimated = frame[frame["umfe_exact"] == False]        # noqa: E712
+        if len(estimated):
+            print(f"\n{len(estimated)} uMFE counts are extrapolated from a "
+                  f"verified subsample, not exact totals.")
+
     for payload in load(args.out, "budget"):
-        section(f"budget ({payload['target']}, {payload['seconds']:.0f}s each)")
-        frame = pd.DataFrame([{k: v for k, v in r.items() if k != "timeline"}
-                              for r in payload["results"]])
-        print(frame[["method", "distinct_solutions", "per_second",
-                     "candidates_evaluated"]]
-              .sort_values("distinct_solutions", ascending=False)
-              .to_string(index=False))
-        analysis = payload.get("break_even")
-        if analysis:
-            print("break-even:",
-                  "unreachable (trained policy is slower per second)"
-                  if not analysis["reachable"]
-                  else f"~{analysis['solutions']:.0f} solutions")
+        for replicate in (payload.get("replicates")
+                          or [{"seed": None,
+                               "break_even": payload.get("break_even")}]):
+            analysis = replicate.get("break_even")
+            if analysis:
+                print(f"break-even ({payload['target']}, seed "
+                      f"{replicate.get('seed')}):",
+                      "unreachable (trained policy is slower per second)"
+                      if not analysis["reachable"]
+                      else f"~{analysis['solutions']:.0f} solutions")
 
     records = sweep_records(args.out)
     if records:
@@ -914,18 +1243,36 @@ def cmd_summary(args) -> None:
 
     rows = [r for p in load(args.out, "eterna") for r in p.get("rows", [])]
     if rows:
-        frame = pd.DataFrame(rows).drop_duplicates("puzzle")
-        solvable = frame[frame["known_solvable_umfe"]]
-        unsolved = frame[~frame["known_solvable_umfe"]]
-        section("Eterna100")
-        print(f"known-solvable: {int(solvable['solved_here'].sum())}"
-              f"/{len(solvable)} solved")
-        print(f"negative control: {int(unsolved['solved_here'].sum())}"
-              f"/{len(unsolved)} reported solved")
-        if unsolved["solved_here"].any():
-            print("  CHECK THESE -- verified solutions on never-solved puzzles:")
-            print(unsolved[unsolved["solved_here"]][
-                ["puzzle", "name", "n_distinct"]].to_string(index=False))
+        frame = pd.DataFrame(rows)
+        if "method" not in frame:
+            frame["method"] = "unrecorded (pre-dates --method)"
+        frame["method"] = frame["method"].fillna("unrecorded")
+
+        # Grouped by method, because an Eterna count belongs to the search
+        # that produced it: pooling them reports one method's puzzles under
+        # another's name, which is exactly what went wrong before.
+        for method, part in frame.groupby("method"):
+            part = part.drop_duplicates("puzzle")
+            solvable = part[part["known_solvable_umfe"]]
+            unsolved = part[~part["known_solvable_umfe"]]
+            section(f"Eterna100 -- {method}")
+            print(f"puzzles attempted: {len(part)} of 100")
+            print(f"known-solvable (uMFE): {int(solvable['solved_here'].sum())}"
+                  f"/{len(solvable)} solved under the MFE-tie rule"
+                  + (f", {int(solvable['solved_here_umfe'].sum())}/"
+                     f"{len(solvable)} under the published uMFE rule"
+                     if "solved_here_umfe" in part else
+                     "  (uMFE not recorded in this file)"))
+            print(f"negative control: {int(unsolved['solved_here'].sum())}"
+                  f"/{len(unsolved)} reported solved (MFE tie)")
+
+            strict = (unsolved[unsolved["solved_here_umfe"]]
+                      if "solved_here_umfe" in part else
+                      unsolved[unsolved["solved_here"]])
+            if len(strict):
+                print("  CHECK THESE -- solutions on never-solved puzzles:")
+                print(strict[["puzzle", "name", "n_distinct"]]
+                      .to_string(index=False))
 
 
 def cmd_export(args) -> None:
@@ -969,31 +1316,57 @@ def cmd_export(args) -> None:
     dump("designability_examples", examples)
 
     # --- compute-matched budget ------------------------------------------
-    budget, timeline = [], []
+    # One row per (target, seed, method). The nested lists -- timeline, batch
+    # ends, the sequences themselves -- go to their own files: a list stuffed
+    # into a CSV cell is neither readable nor parseable, and the solutions are
+    # what `verify` and the diversity comparison need as rows.
+    budget, timeline, sequences = [], [], []
+    nested = {"timeline", "batch_ends", "solutions"}
 
     for payload in load(args.out, "budget"):
-        target = payload.get("target")
-        break_even = payload.get("break_even") or {}
+        cutoff = payload.get("seconds")
+        replicates = payload.get("replicates") or [{
+            "target": payload.get("target"),
+            "structure": payload.get("structure"),
+            "seed": payload.get("meta", {}).get("args", {}).get("seed"),
+            "train_seconds": payload.get("train_seconds"),
+            "break_even": payload.get("break_even"),
+            "results": payload.get("results", []),
+        }]
 
-        for result in payload.get("results", []):
-            budget.append({
-                "target": target,
-                "budget_seconds": payload.get("seconds"),
-                "train_seconds": payload.get("train_seconds"),
-                "break_even_reachable": break_even.get("reachable"),
-                "break_even_solutions": break_even.get("solutions"),
-                **{k: v for k, v in result.items() if k != "timeline"}})
+        for replicate in replicates:
+            target = replicate.get("target")
+            seed = replicate.get("seed")
+            break_even = replicate.get("break_even") or {}
 
-            for point in result.get("timeline", []):
-                elapsed, found = (point if isinstance(point, (list, tuple))
-                                  else (point.get("elapsed"),
-                                        point.get("solutions")))
-                timeline.append({"target": target,
-                                 "method": result.get("method"),
-                                 "elapsed": elapsed, "solutions": found})
+            for result in replicate.get("results", []):
+                method = result.get("method")
+                budget.append({
+                    "target": target, "seed": seed,
+                    "budget_seconds": cutoff,
+                    "train_seconds": replicate.get("train_seconds"),
+                    "break_even_reachable": break_even.get("reachable"),
+                    "break_even_solutions": break_even.get("solutions"),
+                    "distinct_at_cutoff": (R.solutions_at(result, cutoff)
+                                           if cutoff else None),
+                    **{k: v for k, v in result.items() if k not in nested}})
+
+                for point in result.get("timeline", []):
+                    elapsed, found = (point if isinstance(point, (list, tuple))
+                                      else (point.get("elapsed"),
+                                            point.get("solutions")))
+                    timeline.append({"target": target, "seed": seed,
+                                     "method": method, "elapsed": elapsed,
+                                     "solutions": found})
+
+                for rank, sequence in enumerate(result.get("solutions", [])):
+                    sequences.append({"target": target, "seed": seed,
+                                      "method": method, "rank": rank,
+                                      "sequence": sequence})
 
     dump("budget", budget)
     dump("budget_timeline", timeline)
+    dump("budget_solutions", sequences)
 
     # --- crossover sweep --------------------------------------------------
     sweep, curves, sequences = [], [], []
@@ -1063,6 +1436,545 @@ def cmd_export(args) -> None:
     print(f"\n{len(written)} tables -> {args.csv}/")
 
 
+def budget_runs(out_dir: str) -> list[dict]:
+    """Every (target, seed, method) row across every budget file.
+
+    Reads the `replicates` block when present and falls back to the old flat
+    `results` block, so files written before replication became the default
+    still load -- they just contribute one seed each.
+    """
+    rows = []
+    for payload in load(out_dir, "budget"):
+        cutoff = payload.get("seconds")
+        replicates = payload.get("replicates") or [{
+            "target": payload.get("target"),
+            "structure": payload.get("structure"),
+            "seed": payload.get("meta", {}).get("args", {}).get("seed"),
+            "train_seconds": payload.get("train_seconds"),
+            "results": payload.get("results", []),
+        }]
+
+        for replicate in replicates:
+            for result in replicate.get("results", []):
+                rows.append({
+                    "target": replicate.get("target"),
+                    "length": len(replicate.get("structure") or ""),
+                    "seed": replicate.get("seed"),
+                    "budget_seconds": cutoff,
+                    "method": result.get("method"),
+                    "distinct": result.get("distinct_solutions"),
+                    "distinct_at_cutoff": (R.solutions_at(result, cutoff)
+                                           if cutoff else None),
+                    "umfe": result.get("umfe_solutions"),
+                    "umfe_rate": result.get("umfe_rate"),
+                    "umfe_exact": result.get("umfe_exact"),
+                    "elapsed": result.get("elapsed"),
+                    "overshoot": result.get("overshoot"),
+                    "first_batch_seconds": result.get("first_batch_seconds"),
+                    "slowest_batch_seconds": result.get("slowest_batch_seconds"),
+                    "solutions": result.get("solutions", []),
+                })
+    return rows
+
+
+def cmd_compare(args) -> None:
+    """Paired, like-for-like comparison across methods, from budget results.
+
+    Three things the raw per-run counts cannot show on their own:
+
+    * what each method had FINISHED by the cutoff, not what it printed when
+      its last overrunning batch came back;
+    * paired per-target differences and per-target medians across seeds,
+      rather than one ratio from one run on one target;
+    * diversity at a FIXED number of solutions per method, with an explicit
+      count of how often a method could not supply that many.
+
+    Reads results/budget_*.json. No folding, so it runs anywhere.
+    """
+    rows = budget_runs(args.out)
+    if not rows:
+        raise SystemExit("no budget results in " + args.out)
+
+    targets = sorted({r["target"] for r in rows})
+    methods = sorted({r["method"] for r in rows})
+    column = "distinct_at_cutoff" if not args.raw_counts else "distinct"
+
+    print(f"{len(rows)} runs; {len(targets)} targets; {len(methods)} methods")
+    print(f"counting: {column}"
+          + ("" if args.raw_counts else
+             "  (solutions completed by the budget cutoff)") + "\n")
+
+    per_target = []
+    for target in targets:
+        entry = {"target": target, "methods": {}}
+        for method in methods:
+            values = [r[column] for r in rows
+                      if r["target"] == target and r["method"] == method
+                      and r[column] is not None]
+            umfe = [r["umfe"] for r in rows
+                    if r["target"] == target and r["method"] == method
+                    and r["umfe"] is not None]
+            if values:
+                entry["methods"][method] = {
+                    "runs": len(values), "values": values,
+                    "median": float(np.median(values)),
+                    "min": int(min(values)), "max": int(max(values)),
+                    "zero_runs": int(sum(v == 0 for v in values)),
+                    "umfe_median": float(np.median(umfe)) if umfe else None,
+                }
+        per_target.append(entry)
+
+        print(target)
+        for method, stats in entry["methods"].items():
+            spread = (f"{stats['min']:,}-{stats['max']:,}"
+                      if stats["min"] != stats["max"] else f"{stats['min']:,}")
+            umfe = ("" if stats["umfe_median"] is None
+                    else f"   uMFE median {stats['umfe_median']:,.0f}")
+            print(f"  {method:<34} median {stats['median']:>9,.0f}  "
+                  f"[{spread}]  n={stats['runs']}"
+                  + (f"  zeros={stats['zero_runs']}" if stats["zero_runs"]
+                     else "") + umfe)
+        print()
+
+    # Paired differences: the same targets, method against method, with the
+    # target as the unit of analysis. A ratio of pooled totals across
+    # different target sets is not a comparison, and an unpaired test across
+    # 12-193 nt targets measures the spread between targets, not between
+    # methods.
+    pairs = []
+    if args.reference:
+        if args.reference not in methods:
+            print(f"NOTE: reference {args.reference!r} is not among the "
+                  f"methods in these results; no paired statistics.\n")
+        for method in [m for m in methods if m != args.reference]:
+            left = {e["target"]: e["methods"][method]["median"]
+                    for e in per_target if method in e["methods"]}
+            right = {e["target"]: e["methods"][args.reference]["median"]
+                     for e in per_target if args.reference in e["methods"]}
+
+            stats = R.paired_comparison(left, right, seed=args.seed)
+            if not stats["usable"]:
+                continue
+            stats.update({"method": method, "reference": args.reference})
+            pairs.append(stats)
+
+            interval = stats["difference_ci"]
+            print(f"{method}  vs  {args.reference}")
+            print(f"  ahead on {stats['wins']}/{stats['targets']} targets "
+                  f"(lost {stats['losses']}, tied {stats['ties']});  "
+                  f"sign test p = {stats['sign_test_p']:.3f}")
+            if stats.get("wilcoxon"):
+                print(f"  Wilcoxon signed-rank p = "
+                      f"{stats['wilcoxon']['p']:.3f}")
+            print(f"  median paired difference {stats['median_difference']:+,.0f} "
+                  f"solutions  [95% CI {interval['low']:+,.0f}, "
+                  f"{interval['high']:+,.0f}]")
+            if "ratio_median" in stats:
+                print(f"  per-target ratio: median {stats['ratio_median']:.2f}x, "
+                      f"range {stats['ratio_min']:.2f}-{stats['ratio_max']:.2f}x "
+                      f"over {stats['ratio_targets']} targets")
+            if stats["reference_zero_targets"]:
+                print(f"  ratio undefined on {stats['reference_zero_targets']} "
+                      f"target(s) where {args.reference} found nothing -- "
+                      f"excluded from the ratio, kept in the test")
+            print()
+
+        if len(targets) < 5:
+            print(f"WARNING: {len(targets)} targets. The paired tests above "
+                  f"have almost no power at this n; the Wilcoxon test is "
+                  f"suppressed below 5. Treat them as descriptive.\n")
+
+    # Diversity at a fixed sample size, which is the only way to compare it.
+    diversity = []
+    print(f"diversity at n={args.diversity_n} distinct solutions "
+          f"(mean % of positions differing)")
+    for entry in per_target:
+        line = {"target": entry["target"], "methods": {}}
+        for method in methods:
+            pooled: list[str] = []
+            for r in rows:
+                if r["target"] == entry["target"] and r["method"] == method:
+                    pooled.extend(r["solutions"])
+            score = R.diversity_at_n(sorted(set(pooled)), args.diversity_n,
+                                     repeats=args.diversity_repeats)
+            line["methods"][method] = score
+        diversity.append(line)
+
+        print(f"  {entry['target']}")
+        for method, score in line["methods"].items():
+            if score["enough"]:
+                print(f"    {method:<34} {score['mean_percent_differing']:5.1f}%"
+                      f" +/- {score['std']:.1f}  (pool {score['available']:,})")
+            else:
+                print(f"    {method:<34} too few: {score['available']:,} < "
+                      f"{args.diversity_n}")
+    print()
+
+    shortfalls = sum(1 for line in diversity for score in line["methods"].values()
+                     if not score["enough"])
+    if shortfalls:
+        print(f"{shortfalls} (target, method) cells could not supply "
+              f"{args.diversity_n} solutions, and are reported as a shortfall "
+              f"rather than compared at a smaller n.")
+
+    save({"experiment": "compare", "meta": metadata(args), "column": column,
+          "targets": targets, "methods": methods, "per_target": per_target,
+          "pairs": pairs, "diversity": diversity,
+          "diversity_n": args.diversity_n},
+         args, "compare", args.tag)
+
+
+def cmd_crossover(args) -> None:
+    """Test the difficulty crossover instead of restating it.
+
+    The claim is that the learned sampler wins on hard targets and loses on
+    easy ones, with a threshold in the classical hit rate. As originally
+    derived it cannot be tested by the data it came from: the same baseline
+    rates both defined "hard" and entered the comparison, so a target where
+    the baseline had an unlucky run is labelled hard AND hands the comparison
+    its advantage. The correlation follows by construction.
+
+    This command keeps the two apart:
+
+    * difficulty comes from `hitrate`, a separate experiment with its own
+      seeds, never from the runs being compared;
+    * the threshold is fitted on one set of targets and tested on another it
+      has never seen;
+    * the test set's accuracy is reported against the majority-class rate,
+      because a rule that says "the method always wins" scores well whenever
+      the method usually wins and has predicted nothing.
+    """
+    difficulty = {row["target"]: row.get("best_baseline")
+                  for row in hit_rate_rows(args.difficulty_out or args.out)
+                  if row.get("best_baseline") is not None}
+    if not difficulty:
+        raise SystemExit("no hitrate results: difficulty must be estimated "
+                         "from a separate experiment, not from the comparison")
+
+    rows = budget_runs(args.out)
+    if not rows:
+        raise SystemExit("no budget results in " + args.out)
+
+    observations = []
+    for target in sorted({r["target"] for r in rows}):
+        if target not in difficulty:
+            continue
+
+        def median_for(method: str):
+            values = [r["distinct_at_cutoff"] for r in rows
+                      if r["target"] == target and r["method"] == method
+                      and r["distinct_at_cutoff"] is not None]
+            return float(np.median(values)) if values else None
+
+        method_value = median_for(args.method)
+        reference_value = median_for(args.reference)
+        if method_value is None or reference_value is None:
+            continue
+
+        observations.append({"target": target,
+                             "difficulty": difficulty[target],
+                             "method": method_value,
+                             "reference": reference_value,
+                             "won": method_value > reference_value})
+
+    if len(observations) < 4:
+        raise SystemExit(f"only {len(observations)} targets have both a "
+                         f"difficulty estimate and both methods; "
+                         f"nothing to fit")
+
+    held_out = set(args.holdout or [])
+    if not held_out:
+        # Deterministic split on the target name, so the same targets are
+        # held out every time this is run: a split redrawn per run until the
+        # result looks good is not a held-out test.
+        ordered = sorted(o["target"] for o in observations)
+        held_out = set(ordered[1::3])
+
+    fit = [o for o in observations if o["target"] not in held_out]
+    test = [o for o in observations if o["target"] in held_out]
+    print(f"{len(observations)} targets: {len(fit)} to fit, {len(test)} held out")
+    print(f"claim: {args.method} beats {args.reference} when the classical "
+          f"hit rate is BELOW the threshold\n")
+
+    if not fit or not test:
+        raise SystemExit("the split left one side empty; pass --holdout")
+
+    # The threshold that best separates wins from losses on the fit set.
+    # A single cut point, because that is exactly what the claim asserts and
+    # anything richer would not be testable at this sample size.
+    candidates = sorted({o["difficulty"] for o in fit})
+    best_threshold, best_score = None, -1.0
+    for threshold in candidates:
+        correct = sum((o["difficulty"] <= threshold) == o["won"] for o in fit)
+        if correct > best_score:
+            best_threshold, best_score = threshold, correct
+
+    fit_accuracy = best_score / len(fit)
+    print(f"fitted threshold: baseline hit rate {best_threshold:.4%}")
+    print(f"  fit-set accuracy {fit_accuracy:.0%} ({int(best_score)}/{len(fit)})")
+
+    correct = sum((o["difficulty"] <= best_threshold) == o["won"] for o in test)
+    accuracy = correct / len(test)
+    majority = max(sum(o["won"] for o in test),
+                   len(test) - sum(o["won"] for o in test)) / len(test)
+
+    print(f"\nHELD-OUT: {correct}/{len(test)} correct ({accuracy:.0%})")
+    print(f"  always predicting the majority outcome scores {majority:.0%}")
+    print(f"  binomial p (vs chance) = "
+          f"{R.sign_test(correct, len(test) - correct):.3f}")
+
+    verdict = ("the threshold predicts held-out targets better than the "
+               "majority rule does" if accuracy > majority else
+               "the threshold does NOT beat the majority rule on held-out "
+               "targets -- it describes the data it was fitted to")
+    print(f"\n  {verdict}.")
+    if len(test) < 5:
+        print("  At this many held-out targets the comparison is "
+              "descriptive; do not report a p-value as evidence.")
+
+    print()
+    for observation in sorted(observations, key=lambda o: o["difficulty"]):
+        side = "held out" if observation["target"] in held_out else "fit"
+        print(f"  {observation['target']:<22} baseline "
+              f"{observation['difficulty']:7.4%}  "
+              f"{observation['method']:>8,.0f} vs {observation['reference']:>8,.0f}"
+              f"  {'win ' if observation['won'] else 'loss'}  [{side}]")
+
+    save({"experiment": "crossover", "meta": metadata(args),
+          "method": args.method, "reference": args.reference,
+          "threshold": best_threshold, "fit_accuracy": fit_accuracy,
+          "holdout": sorted(held_out), "holdout_accuracy": accuracy,
+          "holdout_majority": majority, "observations": observations},
+         args, "crossover", args.tag)
+
+
+def tex_escape(text: str) -> str:
+    """Method labels carry parentheses and underscores; targets carry both."""
+    return (str(text).replace("\\", r"\textbackslash{}")
+            .replace("_", r"\_").replace("&", r"\&").replace("%", r"\%")
+            .replace("#", r"\#").replace("$", r"\$"))
+
+
+def cmd_tables(args) -> None:
+    """Write the paper's result tables, and its prose numbers, from the data.
+
+    The review's hardest-to-fix finding was an inconsistent headline: the
+    manuscript's 1.7-15.2x and the poster's 1.3-33.1x were different
+    comparisons, both called the result. That happens whenever a number is
+    typed into prose by hand -- it is correct on the day and drifts from the
+    table at the next re-run.
+
+    So every number the paper states about the comparison is emitted here as a
+    LaTeX macro, from the same JSON the tables come from. `\\input` the macro
+    file, write `\\HeadlineRatioRange` instead of `1.7--15.2`, and the abstract
+    cannot disagree with the table, because there is only one source.
+    """
+    rows = budget_runs(args.out)
+    if not rows:
+        raise SystemExit("no budget results in " + args.out)
+
+    os.makedirs(args.tex, exist_ok=True)
+    column = "distinct_at_cutoff" if not args.raw_counts else "distinct"
+    targets = sorted({r["target"] for r in rows})
+    methods = sorted({r["method"] for r in rows})
+    seeds = sorted({r["seed"] for r in rows if r["seed"] is not None})
+
+    def values(target: str, method: str) -> list:
+        return [r[column] for r in rows if r["target"] == target
+                and r["method"] == method and r[column] is not None]
+
+    medians = {(t, m): (float(np.median(v)) if (v := values(t, m)) else None)
+               for t in targets for m in methods}
+
+    written = []
+
+    def write(name: str, body: str) -> None:
+        path = os.path.join(args.tex, name)
+        with open(path, "w") as handle:
+            handle.write("% Generated by `python run.py tables`. Do not edit.\n"
+                         "% Regenerate after every re-run; never hand-correct.\n")
+            handle.write(body)
+        written.append(path)
+        print(f"wrote {path}")
+
+    # --- the main results table ------------------------------------------
+    lengths = {r["target"]: r["length"] for r in rows}
+    head = " & ".join(["Target", "nt"] + [tex_escape(m.split(" (")[0])
+                                          for m in methods])
+    lines = [r"\begin{tabular}{@{}lr" + "r" * len(methods) + r"@{}}",
+             r"\toprule", head + r" \\", r"\midrule"]
+
+    for target in targets:
+        best = max((medians[(target, m)] or -1) for m in methods)
+        cells = []
+        for method in methods:
+            value = medians[(target, method)]
+            if value is None:
+                cells.append("--")
+            elif value == best:
+                cells.append(r"\textbf{" + f"{value:,.0f}" + "}")
+            else:
+                cells.append(f"{value:,.0f}")
+        lines.append(f"\\texttt{{{tex_escape(target)}}} & {lengths[target]} & "
+                     + " & ".join(cells) + r" \\")
+
+    lines += [r"\bottomrule", r"\end{tabular}"]
+    write("table_budget.tex", "\n".join(lines) + "\n")
+
+    # --- paired statistics ------------------------------------------------
+    pairs = []
+    if args.reference in methods:
+        for method in [m for m in methods if m != args.reference]:
+            left = {t: medians[(t, method)] for t in targets
+                    if medians[(t, method)] is not None}
+            right = {t: medians[(t, args.reference)] for t in targets
+                     if medians[(t, args.reference)] is not None}
+            stats = R.paired_comparison(left, right, seed=args.seed)
+            if stats["usable"]:
+                stats["method"] = method
+                pairs.append(stats)
+
+        lines = [r"\begin{tabular}{@{}lrrrr@{}}", r"\toprule",
+                 r"Method & Targets ahead & Median diff. & 95\% CI & $p$ \\",
+                 r"\midrule"]
+        for stats in pairs:
+            interval = stats["difference_ci"]
+            lines.append(
+                f"{tex_escape(stats['method'].split(' (')[0])} & "
+                f"{stats['wins']}/{stats['targets']} & "
+                f"{stats['median_difference']:+,.0f} & "
+                f"[{interval['low']:+,.0f}, {interval['high']:+,.0f}] & "
+                f"{stats['sign_test_p']:.3f}" + r" \\")
+        lines += [r"\bottomrule", r"\end{tabular}"]
+        write("table_paired.tex", "\n".join(lines) + "\n")
+
+    # --- every number the prose is allowed to state -----------------------
+    macros = [
+        (r"\NTargets", f"{len(targets)}"),
+        (r"\NSeeds", f"{len(seeds)}"),
+        (r"\NMethods", f"{len(methods)}"),
+        (r"\BudgetSeconds", f"{rows[0]['budget_seconds']:.0f}"),
+        (r"\TargetLengthRange",
+         f"{min(lengths.values())}--{max(lengths.values())}"),
+        (r"\OutcomeName",
+         "distinct verified designs completed within the budget"
+         if not args.raw_counts else "distinct verified designs reported"),
+    ]
+
+    for stats in pairs:
+        key = "".join(word.capitalize() for word in
+                      re.findall(r"[A-Za-z]+", stats["method"].split(" (")[0]))
+        macros.append((rf"\{key}Wins", f"{stats['wins']}/{stats['targets']}"))
+        macros.append((rf"\{key}SignP", f"{stats['sign_test_p']:.3f}"))
+        if "ratio_median" in stats:
+            macros.append((rf"\{key}RatioRange",
+                           f"{stats['ratio_min']:.1f}--{stats['ratio_max']:.1f}"))
+            macros.append((rf"\{key}RatioMedian",
+                           f"{stats['ratio_median']:.1f}"))
+        if stats["reference_zero_targets"]:
+            macros.append((rf"\{key}ReferenceZeroTargets",
+                           f"{stats['reference_zero_targets']}"))
+
+    body = [f"% Reference method for every paired macro: "
+            f"{args.reference}\n"]
+    for name, value in macros:
+        body.append(rf"\newcommand{{{name}}}{{{value}}}")
+    write("macros.tex", "\n".join(body) + "\n")
+
+    print(f"\n{len(written)} files -> {args.tex}/")
+    print("In the manuscript: \\input{generated/macros.tex} in the preamble, "
+          "then write \\NTargets and \\BoltzmannRatioRange rather than "
+          "typing the numbers.")
+
+
+def cmd_verify(args) -> None:
+    """Independently re-verify every stored solution sequence.
+
+    Takes nothing from the search on trust: re-folds each saved sequence from
+    scratch with a fresh oracle and reports, per (file, target, method), how
+    many pass the MFE-tie rule and how many pass the strict unique-MFE rule.
+    A mismatch against the recorded count is a bug in the harness, and this is
+    the command that would find it.
+    """
+    files = sorted(f for f in os.listdir(args.out)
+                   if f.startswith(args.prefix) and f.endswith(".json"))
+    if not files:
+        raise SystemExit(f"nothing matching {args.prefix}* in {args.out}")
+
+    rows, failures = [], 0
+
+    for filename in files:
+        with open(os.path.join(args.out, filename)) as handle:
+            payload = json.load(handle)
+
+        for target, structure, method, sequences, claimed in iter_solutions(payload):
+            if not sequences:
+                continue
+            sequences = sequences[:args.limit] if args.limit else sequences
+            oracle = R.FoldingOracle(structure, workers=args.workers)
+            arrays = np.array([R.sequence_to_array(s) for s in sequences])
+
+            tie = int(oracle.hits(arrays).sum())
+            unique = int(oracle.unique_mfe(arrays).sum())
+            ok = tie == len(sequences)
+            failures += 0 if ok else 1
+
+            rows.append({"file": filename, "target": target, "method": method,
+                         "checked": len(sequences), "mfe_tie": tie,
+                         "unique_mfe": unique, "claimed_distinct": claimed,
+                         "all_pass": ok})
+            print(f"{filename:<34} {str(target):<20} {str(method)[:28]:<30} "
+                  f"{tie:>5}/{len(sequences):<5} tie   {unique:>5} uMFE"
+                  + ("" if ok else "   <- FAILED RE-VERIFICATION"))
+
+    R.FoldingOracle.shutdown_pools()
+    print(f"\n{len(rows)} groups checked, {failures} failed")
+    if failures:
+        raise SystemExit("re-verification failed: do not publish these numbers")
+
+    save({"experiment": "verify", "meta": metadata(args), "rows": rows},
+         args, "verify", args.tag)
+
+
+def iter_solutions(payload: dict):
+    """(target, structure, method, sequences, claimed_count) from any result file."""
+    experiment = payload.get("experiment")
+
+    if experiment == "budget":
+        replicates = payload.get("replicates") or [payload]
+        for replicate in replicates:
+            structure = replicate.get("structure") or payload.get("structure")
+            for result in replicate.get("results", []):
+                yield (replicate.get("target") or payload.get("target"),
+                       structure, result.get("method"),
+                       result.get("solutions", []),
+                       result.get("distinct_solutions"))
+
+    elif experiment == "sweep":
+        for record in payload.get("records", []):
+            yield (record["target"], record["structure"],
+                   f"GFlowNet (window {record.get('attention_window')})",
+                   record.get("solutions", []),
+                   record.get("gflownet_distinct"))
+
+    elif experiment == "designability":
+        for row in payload.get("rows", []):
+            yield (row["target"], row["structure"], "adaptive walk",
+                   row.get("examples", []), row.get("n_distinct"))
+
+    elif experiment == "eterna":
+        frame = None
+        for row in payload.get("rows", []):
+            if not row.get("examples"):
+                continue
+            if frame is None:
+                frame = R.eterna100().set_index("puzzle")
+            yield (f"eterna_{row['puzzle']}",
+                   frame.loc[row["puzzle"], "structure"],
+                   row.get("method"), row.get("examples"),
+                   row.get("n_distinct"))
+
+
 # --------------------------------------------------------------------------
 # CLI
 # --------------------------------------------------------------------------
@@ -1084,6 +1996,21 @@ def main() -> None:
         sub.add_argument("--max-length", type=int, default=90)
         sub.add_argument("--no-taneda", action="store_true")
         sub.add_argument("--eval-samples", type=int, default=2000)
+        sub.add_argument("--no-umfe", action="store_true",
+                         help="skip the strict unique-MFE re-verification; "
+                              "the remaining counts are MFE ties only, and "
+                              "are not comparable with published Eterna or "
+                              "SAMFEO totals")
+        sub.add_argument("--umfe-seconds", type=float, default=60.0,
+                         help="cap the unique-MFE verification at this many "
+                              "seconds per method; 0 checks the whole "
+                              "retained sample. Verification runs on a "
+                              "uniform subsample, so the RATE is unbiased "
+                              "either way and a count derived from it is "
+                              "flagged as an estimate")
+        sub.add_argument("--keep-solutions", type=int, default=2000,
+                         help="how many solution sequences to store per "
+                              "method, for diversity and re-verification")
         return sub
 
     sub = add("smoke", cmd_smoke, "end-to-end check; run this first")
@@ -1104,9 +2031,21 @@ def main() -> None:
     sub = add("budget", cmd_budget, "compute-matched comparison (decisive)")
     sub.add_argument("--seconds", type=float, default=180.0)
     sub.add_argument("--target", default=None)
+    sub.add_argument("--seeds", type=int, nargs="*", default=None,
+                     help="independent replicates of the whole comparison; "
+                          "defaults to the single --seed, which cannot "
+                          "separate a method difference from run-to-run noise")
+    sub.add_argument("--targets-file", default=None,
+                     help=f"one target name per line; defaults to "
+                          f"{os.path.relpath(TARGET_LIST)} when it exists")
+    sub.add_argument("--task-id", type=int, default=None,
+                     help="run one (target, seed) cell of the grid; for a "
+                          "Slurm array, size it from --list")
+    sub.add_argument("--list", action="store_true",
+                     help="print the (target, seed) grid and exit")
     sub.add_argument("--methods", nargs="*",
                      default=list(R.CANDIDATE_GENERATORS)
-                     + ["gflownet_training", "gflownet_inference"])
+                     + ["samfeo", "gflownet_training", "gflownet_inference"])
     R.add_gflownet_args(sub)
 
     sub = add("sweep", cmd_sweep, "many targets x many seeds (Slurm array)")
@@ -1128,9 +2067,57 @@ def main() -> None:
 
     sub = add("eterna", cmd_eterna, "Eterna100 + negative control")
     sub.add_argument("--seconds", type=float, default=30.0)
+    sub.add_argument("--method", default="adaptive_walk",
+                     choices=list(R.CANDIDATE_GENERATORS)
+                     + list(R.EXTERNAL_METHODS) + ["gflownet_training"],
+                     help="which method is being evaluated; it is written "
+                          "into every row, because an Eterna result belongs "
+                          "to the search that produced it")
     sub.add_argument("--max-puzzle-length", type=int, default=100)
     sub.add_argument("--shard", type=int, default=0)
     sub.add_argument("--n-shards", type=int, default=1)
+    R.add_gflownet_args(sub)
+
+    sub = add("compare", cmd_compare, "paired cross-method comparison")
+    sub.add_argument("--reference", default="adaptive walk (local search)",
+                     help="method to pair every other one against, by label")
+    sub.add_argument("--diversity-n", type=int, default=50,
+                     help="sample size at which diversity is compared; a "
+                          "method that never found this many is reported as "
+                          "a shortfall, not compared at a smaller n")
+    sub.add_argument("--diversity-repeats", type=int, default=20)
+    sub.add_argument("--raw-counts", action="store_true",
+                     help="count every solution a run reported, including "
+                          "any found by a batch that finished after the "
+                          "cutoff; the default counts only what was ready")
+
+    sub = add("crossover", cmd_crossover, "test the difficulty crossover on held-out targets")
+    sub.add_argument("--method", default="GFlowNet (training included)",
+                     help="the method the crossover claim is about")
+    sub.add_argument("--reference", default="Boltzmann (RNARedPrint)",
+                     help="the method it is claimed to cross over against")
+    sub.add_argument("--holdout", nargs="*", default=None,
+                     help="targets to hold out; default is a fixed "
+                          "deterministic split, never redrawn per run")
+    sub.add_argument("--difficulty-out", default=None,
+                     help="directory holding the INDEPENDENT hitrate runs "
+                          "that difficulty is estimated from; defaults to "
+                          "--out")
+
+    sub = add("tables", cmd_tables, "write the paper's tables and prose numbers")
+    sub.add_argument("--tex", default="paper/generated",
+                     help="directory for the generated .tex files")
+    sub.add_argument("--reference", default="SAMFEO (Zhou et al. 2023)",
+                     help="method every paired statistic is measured against")
+    sub.add_argument("--raw-counts", action="store_true")
+
+    sub = add("verify", cmd_verify, "re-fold every stored solution from scratch")
+    sub.add_argument("--prefix", default="budget",
+                     help="which result files to check: budget, sweep, "
+                          "eterna, designability")
+    sub.add_argument("--limit", type=int, default=0,
+                     help="check at most this many sequences per group; "
+                          "0 checks all of them")
 
     add("figures", cmd_figures, "rebuild all figures from results/")
     add("summary", cmd_summary, "print headline numbers")
